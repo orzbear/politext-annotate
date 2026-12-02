@@ -1,0 +1,243 @@
+"""Fresh application schema; no dependency on Hansard migrations or data."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    create_engine,
+    event,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+
+def uid() -> str:
+    return str(uuid.uuid4())
+
+
+def canonical(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def digest(value: Any) -> str:
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Row(Base):
+    __abstract__ = True
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    created: Mapped[float] = mapped_column(Float, default=time.time)
+
+
+class Migration(Base):
+    __tablename__ = "schema_migrations"
+    version: Mapped[int] = mapped_column(primary_key=True)
+
+
+class User(Row):
+    __tablename__ = "users"
+    username: Mapped[str] = mapped_column(String(100), unique=True)
+    password: Mapped[str] = mapped_column(Text)
+    admin: Mapped[bool] = mapped_column(Boolean, default=False)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    failures: Mapped[int] = mapped_column(Integer, default=0)
+    locked_until: Mapped[float] = mapped_column(Float, default=0)
+
+
+class Login(Row):
+    __tablename__ = "sessions"
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    csrf: Mapped[str] = mapped_column(String(100))
+    expires: Mapped[float] = mapped_column(Float)
+    touched: Mapped[float] = mapped_column(Float, default=time.time)
+
+
+class Project(Row):
+    __tablename__ = "projects"
+    name: Mapped[str] = mapped_column(String(200))
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    draft: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    revision: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class Member(Row):
+    __tablename__ = "members"
+    __table_args__ = (UniqueConstraint("project_id", "user_id"),)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    role: Mapped[str] = mapped_column(String(30))
+
+
+class Dataset(Row):
+    __tablename__ = "datasets"
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+
+
+class DatasetVersion(Row):
+    __tablename__ = "dataset_versions"
+    __table_args__ = (UniqueConstraint("dataset_id", "number"),)
+    dataset_id: Mapped[str] = mapped_column(ForeignKey("datasets.id"))
+    number: Mapped[int] = mapped_column(Integer)
+    manifest: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
+class Record(Row):
+    __tablename__ = "records"
+    __table_args__ = (UniqueConstraint("version_id", "external_id"),)
+    version_id: Mapped[str] = mapped_column(ForeignKey("dataset_versions.id"), index=True)
+    external_id: Mapped[str] = mapped_column(Text)
+    text: Mapped[str] = mapped_column(Text)
+    text_hash: Mapped[str] = mapped_column(String(64))
+    position: Mapped[int] = mapped_column(Integer)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
+class Study(Row):
+    __tablename__ = "study_versions"
+    __table_args__ = (UniqueConstraint("project_id", "number"),)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    number: Mapped[int] = mapped_column(Integer)
+    config: Mapped[dict[str, Any]] = mapped_column(JSON)
+    sha256: Mapped[str] = mapped_column(String(64))
+
+
+class Selection(Row):
+    __tablename__ = "selections"
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    version_id: Mapped[str] = mapped_column(ForeignKey("dataset_versions.id"))
+    name: Mapped[str] = mapped_column(String(200))
+    purpose: Mapped[str] = mapped_column(String(30))
+    seed: Mapped[int] = mapped_column(Integer)
+    record_ids: Mapped[list[str]] = mapped_column(JSON)
+
+
+class ExampleUse(Row):
+    __tablename__ = "example_uses"
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    record_id: Mapped[str] = mapped_column(ForeignKey("records.id"))
+    text_hash: Mapped[str] = mapped_column(String(64))
+    purpose: Mapped[str] = mapped_column(String(30))
+
+
+class Assignment(Row):
+    __tablename__ = "assignments"
+    __table_args__ = (UniqueConstraint("study_id", "record_id", "user_id", "prediction_id"),)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    study_id: Mapped[str] = mapped_column(ForeignKey("study_versions.id"))
+    record_id: Mapped[str] = mapped_column(ForeignKey("records.id"))
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    prediction_id: Mapped[str] = mapped_column(String(36), default="")
+    revision: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(30), default="assigned")
+
+
+class Annotation(Row):
+    __tablename__ = "annotation_versions"
+    __table_args__ = (UniqueConstraint("assignment_id", "revision"),)
+    assignment_id: Mapped[str] = mapped_column(ForeignKey("assignments.id"), index=True)
+    revision: Mapped[int] = mapped_column(Integer)
+    values: Mapped[dict[str, Any]] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(30))
+    sha256: Mapped[str] = mapped_column(String(64))
+
+
+class Job(Row):
+    __tablename__ = "jobs"
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(30))
+    status: Mapped[str] = mapped_column(String(30), default="preview")
+    config: Mapped[dict[str, Any]] = mapped_column(JSON)
+    result: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+
+
+class Item(Row):
+    __tablename__ = "job_items"
+    __table_args__ = (UniqueConstraint("job_id", "record_id"),)
+    job_id: Mapped[str] = mapped_column(ForeignKey("jobs.id"), index=True)
+    record_id: Mapped[str | None] = mapped_column(ForeignKey("records.id"))
+    status: Mapped[str] = mapped_column(String(30), default="pending", index=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0)
+    available: Mapped[float] = mapped_column(Float, default=0)
+    lease_until: Mapped[float] = mapped_column(Float, default=0)
+    claim: Mapped[str] = mapped_column(String(36), default="")
+    result: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+
+
+class Attempt(Row):
+    __tablename__ = "attempts"
+    item_id: Mapped[str] = mapped_column(ForeignKey("job_items.id"), index=True)
+    number: Mapped[int] = mapped_column(Integer)
+    request: Mapped[dict[str, Any]] = mapped_column(JSON)
+    response: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(30), default="inflight")
+
+
+class Evaluation(Row):
+    __tablename__ = "evaluations"
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    manifest: Mapped[dict[str, Any]] = mapped_column(JSON)
+    report: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
+class Audit(Row):
+    __tablename__ = "audit_events"
+    project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id"))
+    actor_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    action: Mapped[str] = mapped_column(String(100))
+    detail: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
+def database(url: str | None = None):
+    url = url or os.environ.get("PTA_DATABASE_URL")
+    if not url:
+        raise ValueError("Set PTA_DATABASE_URL (PostgreSQL required for deployment)")
+    engine = create_engine(url, pool_pre_ping=True)
+    if url.startswith("sqlite"):
+        @event.listens_for(engine, "connect")
+        def foreign_keys(connection, _):
+            connection.execute("PRAGMA foreign_keys=ON")
+    return engine, sessionmaker(engine, expire_on_commit=False)
+
+
+def migrate(engine) -> None:
+    """Explicit initial migration. Subsequent releases must add numbered migrations."""
+    with engine.begin() as connection:
+        if engine.dialect.name == "postgresql":
+            connection.exec_driver_sql("SELECT pg_advisory_xact_lock(726401)")
+        Migration.__table__.create(connection, checkfirst=True)
+        with Session(bind=connection) as session:
+            versions = list(session.query(Migration.version).all())
+            if any(version != 1 for (version,) in versions):
+                raise ValueError("Database schema is newer than this application")
+            if not versions:
+                Base.metadata.create_all(connection)
+                session.add(Migration(version=1))
+                session.flush()
+
+
+def artifact_root() -> Path:
+    return Path(os.environ.get("PTA_ARTIFACT_ROOT", "data/artifacts")).resolve()
+
+
+def audit(session: Session, action: str, project: str | None = None,
+          actor: str | None = None, **detail: Any) -> None:
+    session.add(Audit(project_id=project, actor_id=actor, action=action, detail=detail))

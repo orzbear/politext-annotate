@@ -1,0 +1,1 @@
+{% extends 'base.html' %}{% block content %}<a href="/p/{{ project.id }}">← {{ project.name }}</a><h1>{{ title }}</h1><section class="card"><pre>{{ detail|tojson(indent=2) }}</pre></section>{% endblock %}

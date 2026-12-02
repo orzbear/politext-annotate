@@ -1,0 +1,53 @@
+name: political-text-annotator
+x-app: &app
+  build: .
+  environment: &environment
+    PTA_DATABASE_URL: postgresql+psycopg://pta:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db/pta
+    PTA_SECRET: ${PTA_SECRET:?Set PTA_SECRET in .env}
+    PTA_ARTIFACT_ROOT: /data
+    PTA_COOKIE_SECURE: ${PTA_COOKIE_SECURE:-false}
+    PTA_ALLOWED_HOSTS: ${PTA_ALLOWED_HOSTS:-localhost,127.0.0.1}
+    OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+  volumes:
+    - artifacts:/data
+  depends_on:
+    db:
+      condition: service_healthy
+  restart: unless-stopped
+services:
+  db:
+    image: postgres:16-bookworm
+    environment:
+      POSTGRES_USER: pta
+      POSTGRES_DB: pta
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U pta -d pta"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  web:
+    <<: *app
+    ports:
+      - "127.0.0.1:${PTA_PORT:-8000}:8000"
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  worker:
+    <<: *app
+    command: [pta, worker]
+  init:
+    <<: *app
+    profiles: [setup]
+    restart: "no"
+    command: [pta, init]
+volumes:
+  database:
+  artifacts:
+
