@@ -1,6 +1,6 @@
 # Political Text Annotator
 
-Political Text Annotator is a self-hosted, corpus-neutral workspace for political research. Researchers bring prepared text data, define a versioned codebook and annotation schema, code a development sample, connect OpenAI or Gemini, evaluate AI output against independent labels, and export a reproducible package.
+Political Text Annotator is a self-hosted, corpus-neutral workspace for social-science text research. Researchers bring speeches, letters, posts, interviews, news, or other prepared text; define a versioned annotation task; code a development sample; connect OpenAI or Gemini; evaluate AI output against independent labels; and export a reproducible package.
 
 Read [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) before extending or deploying this repository. It records the current implementation, known gaps, validation evidence, and useful reference code in the parent Hansard repository.
 
@@ -29,6 +29,8 @@ API keys are optional until an AI job is started. Put `OPENAI_API_KEY` and/or `G
 ## Research workflow
 
 Create a project and import UTF-8 CSV, JSONL, or TXT. An import preview maps the text and optional identifier columns, retains selected metadata, rejects malformed rows before writing, and creates immutable dataset versions. A changed import is a new version; earlier annotations continue to point to their original text hash.
+
+New projects offer neutral starters for a custom codebook, a binary decision, or evidence-grounded coding. These starters are scaffolding only: researchers must replace the placeholder definitions and publish a task version before using the workflow for substantive analysis. Downloading a project configuration provides a portable setup template without copying corpus text, labels, or API keys.
 
 Use **Codebook & schema** to edit fields and choice definitions. Supported fields are single choice, multiple choice, boolean, ordinal, short text, long text, and evidence spans. Save drafts, inspect the JSON/YAML configuration, and publish an immutable study version. Use **Prompts** to choose the metadata sent to a model and render the exact request for a sample record.
 

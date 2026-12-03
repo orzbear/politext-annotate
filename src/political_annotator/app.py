@@ -44,6 +44,7 @@ from political_annotator.db import (
 from political_annotator.exports import plan_export
 from political_annotator.ingest import MAX_UPLOAD, import_records, map_records, parse_upload
 from political_annotator.providers import connection_status, settings
+from political_annotator.presets import available_presets, starter_config
 from political_annotator.security import (
     hash_password,
     make_login_csrf,
@@ -63,7 +64,7 @@ from political_annotator.services import (
     save_draft,
     select_records,
 )
-from political_annotator.study import DEFAULT, form_values, parse_config, render
+from political_annotator.study import form_values, parse_config, render
 
 ROOT = Path(__file__).parent
 
@@ -200,7 +201,7 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         query = select(Project).order_by(Project.created.desc())
         if not user.admin:
             query = query.where((Project.owner_id == user.id) | Project.id.in_(select(Member.project_id).where(Member.user_id == user.id)))
-        return page(request, "home.html", projects=list(session.scalars(query)))
+        return page(request, "home.html", projects=list(session.scalars(query)), presets=available_presets())
 
     @app.post("/projects")
     async def new_project(request: Request, session: Session = Depends(context)):
@@ -208,7 +209,8 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         name = str(form.get("name", "")).strip()
         if not name or len(name) > 200:
             raise ValueError("Project name must contain 1–200 characters")
-        project = Project(name=name, owner_id=request.state.user.id, draft=deepcopy(DEFAULT))
+        project = Project(name=name, owner_id=request.state.user.id,
+                          draft=starter_config(str(form.get("preset", "blank"))))
         session.add(project)
         session.flush()
         audit(session, "project_created", project.id, request.state.user.id)
@@ -339,6 +341,18 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         project_access(session, request, project_id, True)
         study = scoped(session, Study, study_id, project_id)
         return JSONResponse(study.config, headers={"Content-Disposition": 'attachment; filename="study.json"'})
+
+    @app.get("/p/{project_id}/project-config.json")
+    async def download_project_config(project_id: str, request: Request, session: Session = Depends(context)):
+        """Export reusable task setup without text, labels, or API keys."""
+        project_access(session, request, project_id, True)
+        project = session.get(Project, project_id)
+        assert project
+        studies = list(session.scalars(select(Study).where(Study.project_id == project_id).order_by(Study.number)))
+        payload = {"format_version": 1, "project_name": project.name, "draft": project.draft,
+                   "published_tasks": [{"number": study.number, "sha256": study.sha256,
+                                        "config": study.config} for study in studies]}
+        return JSONResponse(payload, headers={"Content-Disposition": 'attachment; filename="project-config.json"'})
 
     @app.post("/p/{project_id}/prompt-preview")
     async def prompt_preview(project_id: str, request: Request, session: Session = Depends(context)):

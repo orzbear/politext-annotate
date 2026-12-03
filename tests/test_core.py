@@ -5,7 +5,17 @@ import pytest
 from political_annotator.ingest import map_records, parse_upload
 from political_annotator.metrics import categorical, evaluate
 from political_annotator.providers import settings
+from political_annotator.presets import available_presets, starter_config
 from political_annotator.study import DEFAULT, output_schema, validate_config, validate_values
+
+
+def test_neutral_project_starters_are_valid_and_independent() -> None:
+    assert [preset["id"] for preset in available_presets()] == ["blank", "binary", "evidence"]
+    first = starter_config("binary")
+    second = starter_config("binary")
+    first["fields"][0]["label"] = "Changed locally"
+    assert second["fields"][0]["label"] == "Feature present"
+    assert starter_config("evidence")["fields"][1]["type"] == "evidence"
 
 
 def test_import_formats_and_duplicate_diagnostics() -> None:
