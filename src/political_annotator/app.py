@@ -43,8 +43,8 @@ from political_annotator.db import (
 )
 from political_annotator.exports import plan_export
 from political_annotator.ingest import MAX_UPLOAD, import_records, map_records, parse_upload
-from political_annotator.providers import connection_status, settings
 from political_annotator.presets import available_presets, starter_config
+from political_annotator.providers import connection_status, settings
 from political_annotator.security import (
     hash_password,
     make_login_csrf,

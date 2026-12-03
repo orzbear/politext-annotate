@@ -4,8 +4,8 @@ import pytest
 
 from political_annotator.ingest import map_records, parse_upload
 from political_annotator.metrics import categorical, evaluate
-from political_annotator.providers import settings
 from political_annotator.presets import available_presets, starter_config
+from political_annotator.providers import settings
 from political_annotator.study import DEFAULT, output_schema, validate_config, validate_values
 
 
