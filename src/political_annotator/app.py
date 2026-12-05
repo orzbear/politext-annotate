@@ -42,7 +42,13 @@ from political_annotator.db import (
     digest,
 )
 from political_annotator.exports import plan_export
-from political_annotator.ingest import MAX_UPLOAD, import_records, map_records, parse_upload
+from political_annotator.ingest import (
+    MAX_COMBINED_UPLOAD,
+    MAX_UPLOAD,
+    import_records,
+    map_records,
+    parse_upload,
+)
 from political_annotator.presets import available_presets, starter_config
 from political_annotator.providers import connection_status, settings
 from political_annotator.security import (
@@ -99,13 +105,13 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
 
     @app.exception_handler(ValueError)
     async def invalid(request: Request, exc: ValueError):
-        return templates.TemplateResponse(request=request, name="error.html", context={"message": str(exc), "user": getattr(request.state, "user", None)}, status_code=400)
+        return templates.TemplateResponse(request=request, name="error.html", context={"message": str(exc), "user": getattr(request.state, "user_view", None)}, status_code=400)
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException):
         if exc.status_code == 401:
             return redirect("/login")
-        return templates.TemplateResponse(request=request, name="error.html", context={"message": exc.detail, "user": getattr(request.state, "user", None)}, status_code=exc.status_code)
+        return templates.TemplateResponse(request=request, name="error.html", context={"message": exc.detail, "user": getattr(request.state, "user_view", None)}, status_code=exc.status_code)
 
     async def context(request: Request):
         token = request.cookies.get("pta_session", "")
@@ -116,6 +122,9 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
             if not login or not user or not user.active or login.expires < now or login.touched < now - 3600:
                 raise HTTPException(401, "Sign in")
             request.state.user, request.state.csrf = user, login.csrf
+            # Error handlers run after this dependency rolls back and closes the
+            # session, so keep a detached-safe view for the error template.
+            request.state.user_view = {"username": user.username, "admin": user.admin}
             if request.method == "POST":
                 form = await request.form(max_part_size=MAX_UPLOAD)
                 supplied = str(form.get("csrf", ""))
@@ -266,8 +275,8 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
             name = Path(upload.filename or "input.txt").name
             rows.extend(parse_upload(name, content))
             sources.append({"name": name, "sha256": hashlib.sha256(content).hexdigest()})
-        if not rows or len(json.dumps(rows)) > 40 * 1024 * 1024:
-            raise ValueError("Import must contain records and fit within 40 MiB; split larger datasets into files")
+        if not rows or len(json.dumps(rows)) > MAX_COMBINED_UPLOAD:
+            raise ValueError(f"Import must contain records and fit within {MAX_COMBINED_UPLOAD // (1024 * 1024)} MiB; split larger datasets into files")
         draft = Job(project_id=project_id, kind="import", config={"rows": rows, "sources": sources, "owner": request.state.user.id})
         session.add(draft)
         session.flush()

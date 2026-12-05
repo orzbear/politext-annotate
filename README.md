@@ -30,7 +30,7 @@ API keys are optional until an AI job is started. Put `OPENAI_API_KEY` and/or `G
 
 Create a project and import UTF-8 CSV, JSONL, or TXT. An import preview maps the text and optional identifier columns, retains selected metadata, rejects malformed rows before writing, and creates immutable dataset versions. A changed import is a new version; earlier annotations continue to point to their original text hash.
 
-New projects offer neutral starters for a custom codebook, a binary decision, or evidence-grounded coding. These starters are scaffolding only: researchers must replace the placeholder definitions and publish a task version before using the workflow for substantive analysis. Downloading a project configuration provides a portable setup template without copying corpus text, labels, or API keys.
+New projects offer neutral starters for a custom codebook, a binary decision, or evidence-grounded coding. These starters are scaffolding only: researchers must replace the placeholder definitions and publish a task version before using the workflow for substantive analysis. Downloading a project configuration provides a portable setup template without copying corpus text, labels, or API keys. The default upload limit is 20 MiB per file and 40 MiB per combined preview; set `PTA_MAX_UPLOAD_MB` in `.env` to raise both limits deliberately.
 
 Use **Codebook & schema** to edit fields and choice definitions. Supported fields are single choice, multiple choice, boolean, ordinal, short text, long text, and evidence spans. Save drafts, inspect the JSON/YAML configuration, and publish an immutable study version. Use **Prompts** to choose the metadata sent to a model and render the exact request for a sample record.
 

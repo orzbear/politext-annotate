@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 from typing import Any
 
 from sqlalchemy import func, select
@@ -12,7 +13,8 @@ from sqlalchemy.orm import Session
 
 from political_annotator.db import Dataset, DatasetVersion, Record, digest
 
-MAX_UPLOAD = 20 * 1024 * 1024
+MAX_UPLOAD = int(os.environ.get("PTA_MAX_UPLOAD_MB", "20")) * 1024 * 1024
+MAX_COMBINED_UPLOAD = 2 * MAX_UPLOAD
 
 
 def parse_upload(name: str, content: bytes) -> list[dict[str, Any]]:
