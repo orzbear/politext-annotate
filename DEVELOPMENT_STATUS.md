@@ -4,13 +4,17 @@ This document is the starting point for the next developer or coding agent. Read
 
 ## What this repository is
 
-`political-text-annotator` is intended to be a standalone, corpus-neutral application for political text research. It is deliberately separate from the parent Hansard application.
+`political-text-annotator` is intended to be a standalone, corpus-neutral application for social-science text research. It is deliberately separate from the parent Hansard application.
 
 The target workflow is:
 
 `import prepared text → define codebook/schema → select development and held-out records → human annotation → configure prompts and provider → run AI annotation → review/evaluate → export a reproducible package`
 
 The application uses FastAPI, Jinja/HTMX-style server-rendered pages, PostgreSQL, SQLAlchemy, and a separate worker process. SQLite is supported for small local tests only.
+
+## Current product direction
+
+The project is focused on interactive, reproducible development and validation of LLM-based text measurements. See [PRODUCT_PLAN.md](PRODUCT_PLAN.md) for the product and research design. Use [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md) before starting work and record evidence at each phase gate. The immediate next phase is the baseline and release-safety review, followed by deployment and test foundation work.
 
 ## Implemented in the current MVP
 
@@ -31,7 +35,7 @@ The application uses FastAPI, Jinja/HTMX-style server-rendered pages, PostgreSQL
 - AI prediction review using the human annotation interface.
 - Categorical, ordinal, Boolean, multilabel, and evidence evaluation metrics.
 - CSV, JSONL, and ZIP research exports with provenance and SHA-256 manifests.
-- Four focused tests covering import diagnostics, schema validation, provider settings, and metrics.
+- Twelve automated tests, including a browser-route integration workflow from login and CSV upload through task editing, prompting, annotation, AI worker processing, evaluation, and ZIP export.
 
 ## Known gaps before public or production use
 
@@ -39,7 +43,7 @@ These are real follow-up tasks, not optional polish.
 
 ### Repository and release
 
-- This directory has not been initialized as its own Git repository. After copying or moving it, run `git init`, choose a remote, and commit the project.
+- Git is already initialised locally. Public distribution remains a separate release decision.
 - Select and add an open-source license. The parent repository intentionally did not make this legal decision.
 - Review all dependency versions and generate a clean lock from the final environment.
 - Add release/versioning policy and a changelog.
@@ -54,11 +58,11 @@ These are real follow-up tasks, not optional polish.
 
 ### Testing and reliability
 
-- The current test suite is intentionally small. Add PostgreSQL integration tests for every persistence service and browser tests for the complete workflow.
+- Add live PostgreSQL integration tests for every persistence service and Playwright browser tests for the complete workflow.
 - Add tests for project isolation, role permissions, CSRF rejection, session expiry, import size limits, and export path safety.
 - Add tests for worker leasing, concurrent claims, retries, pause/resume, ambiguous provider outcomes, and repeated execution.
 - Add provider contract tests with mocked OpenAI and Gemini responses, including refusals, malformed structured output, rate limits, timeouts, and provider schema incompatibilities.
-- Add deterministic export tests that unzip packages and verify every checksum.
+- Add deterministic export tests that unzip packages and verify every checksum; the current end-to-end test verifies ZIP creation/download but not every manifest checksum.
 - Strict mypy is not currently passing. The CI gate currently uses pytest, Ruff, and compilation; either complete the type annotations or explicitly document a relaxed typing policy.
 
 ### Product behavior
@@ -90,7 +94,7 @@ These are real follow-up tasks, not optional polish.
 
 ## Validation currently performed
 
-From the parent development environment:
+From the local development environment:
 
 ```powershell
 $env:PYTHONPATH = "src"
@@ -100,7 +104,7 @@ python -m compileall -q src
 docker compose --env-file .env.example -f compose.yaml config
 ```
 
-The focused tests pass and Ruff/compilation pass. `docker compose config` renders successfully. A live Docker build and PostgreSQL run still need to be performed by a developer with Docker available.
+The 12-test suite, Ruff, and compilation pass. `docker compose config` renders successfully. The end-to-end test uses SQLite and a mocked provider. A live Docker build, PostgreSQL run, real-provider smoke test, and browser test still need to be performed before production use. See [ACCEPTANCE_TESTING.md](ACCEPTANCE_TESTING.md) and [NEXT_STEPS.md](NEXT_STEPS.md).
 
 ## Reference to the parent Hansard repository
 
@@ -129,7 +133,7 @@ The parent application also contains Hansard-only concepts such as `speaker_turn
 
 ## Suggested next development sequence
 
-1. Initialize and publish this repository, add the license, and make a clean install from a fresh checkout.
+1. Establish the local baseline and verify installation from a clean checkout.
 2. Run the complete Docker/PostgreSQL smoke test and fix all deployment issues.
 3. Add integration/browser tests for import → study → assignment → annotation → AI pilot → evaluation → export.
 4. Harden worker/provider recovery and run small real-provider smoke tests.

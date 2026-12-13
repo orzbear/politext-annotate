@@ -4,6 +4,12 @@ Political Text Annotator is a self-hosted, corpus-neutral workspace for social-s
 
 Read [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) before extending or deploying this repository. It records the current implementation, known gaps, validation evidence, and useful reference code in the parent Hansard repository.
 
+See [ACCEPTANCE_TESTING.md](ACCEPTANCE_TESTING.md) for the real-user workflow test and [NEXT_STEPS.md](NEXT_STEPS.md) for prioritized gaps and solution options.
+
+The product direction is documented in [PRODUCT_PLAN.md](PRODUCT_PLAN.md). Every implementation phase has entry criteria, exit gates, and evidence requirements in [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md).
+
+For Codex sessions, copy the short prompt in [CODEX_PROMPT.md](CODEX_PROMPT.md) to start the next checklist item or request a scoped review.
+
 The application is independent of the Australian Hansard repository. Hansard, campaign messages, interview transcripts, news, manifestos, and other prepared text datasets use the same `text` plus optional metadata contract.
 
 ## Run locally with Docker
@@ -50,8 +56,9 @@ The repository has no dependency on the parent Hansard project. For local tests 
 $env:PYTHONPATH = "src"
 $env:PTA_DATABASE_URL = "sqlite:///test.db"
 $env:PTA_SECRET = "a-local-development-secret-with-32-chars"
-python -m pytest
+python -m pytest -q
 python -m ruff check src tests
+python -m compileall -q src tests
 ```
 
 SQLite is a test convenience. PostgreSQL through Docker is the supported team deployment database.
