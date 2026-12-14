@@ -8,6 +8,7 @@ import os
 import time
 from collections import Counter
 from copy import deepcopy
+from difflib import unified_diff
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,8 @@ from political_annotator.db import (
     Dataset,
     DatasetVersion,
     Evaluation,
+    Experiment,
+    ExperimentRun,
     Item,
     Job,
     Login,
@@ -60,12 +63,17 @@ from political_annotator.security import (
     verify_password,
 )
 from political_annotator.services import (
+    add_experiment_run,
     assign,
     create_evaluation,
+    create_experiment,
+    mark_examples,
+    plan_prompt_test,
     plan_run,
     prepare_drafting,
     project_record,
     publish,
+    rendered_request_hash,
     save_annotation,
     save_draft,
     select_records,
@@ -77,6 +85,65 @@ ROOT = Path(__file__).parent
 
 def redirect(url: str) -> RedirectResponse:
     return RedirectResponse(url, status_code=303)
+
+
+def prompt_test_inspection(session: Session, job: Job, target_record_id: str | None = None) -> dict[str, Any] | None:
+    """Build a record-level inspection view from a frozen prompt-test job."""
+    if job.config.get("run_type") != "development_prompt_test":
+        return None
+    study = job.config["study"]
+    record_ids = job.config["record_ids"]
+    target_record_id = target_record_id or record_ids[0]
+    if target_record_id not in record_ids:
+        raise HTTPException(404, "Record is not part of this prompt test")
+    records = {record.id: record for record in session.scalars(
+        select(Record).join(DatasetVersion, Record.version_id == DatasetVersion.id)
+        .join(Dataset, DatasetVersion.dataset_id == Dataset.id)
+        .where(Record.id.in_(record_ids), Dataset.project_id == job.project_id)
+    )}
+    record = records.get(target_record_id)
+    if not record:
+        raise HTTPException(404, "Prompt-test record not found")
+    project_record(session, job.project_id, record.id)
+    examples = [example for example in study.get("examples", [])
+                if example.get("record_id") != record.id
+                and example.get("text_sha256") != record.text_hash]
+    metadata_sent = {key: record.metadata_json[key]
+                     for key in study.get("metadata_keys", []) if key in record.metadata_json}
+    codebook = {"fields": study["fields"]}
+    if "decision_rules" in study:
+        codebook["decision_rules"] = study["decision_rules"]
+    rendered_request = render(study, record.text, record.metadata_json, record.id, record.text_hash)
+    request_sha256 = rendered_request_hash(job.config["provider"], rendered_request)
+    frozen_request_sha256 = job.config.get("request_sha256_by_record", {}).get(record.id)
+    if frozen_request_sha256 and frozen_request_sha256 != request_sha256:
+        raise ValueError("Rendered request does not match this prompt test's frozen hash")
+    return {
+        "record_id": record.id,
+        "external_id": record.external_id,
+        "sample_index": record_ids.index(record.id) + 1,
+        "sample_count": len(record_ids),
+        "records": [{"id": record_id, "external_id": records[record_id].external_id}
+                    for record_id in record_ids if record_id in records],
+        "text": record.text,
+        "metadata": record.metadata_json,
+        "metadata_sent": metadata_sent,
+        "examples": examples,
+        "codebook": codebook,
+        "context": {
+            "research_question": study["question"],
+            "instructions": study["instructions"],
+            "document_context": "Not configured",
+            "retrieved_context": [],
+        },
+        "provider": job.config["provider"]["provider"],
+        "model": job.config["provider"]["model"],
+        "generation_settings": job.config["provider"]["generation"],
+        "prompt_version": job.config.get("prompt_version"),
+        "prompt_sha256": job.config.get("prompt_sha256"),
+        "request_sha256": request_sha256,
+        "request": rendered_request,
+    }
 
 
 def create_app(factory=None, secret: str | None = None) -> FastAPI:
@@ -228,7 +295,7 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
     @app.get("/p/{project_id}")
     async def project_page(project_id: str, request: Request, tab: str = "data", session: Session = Depends(context)):
         project = project_access(session, request, project_id)
-        if tab not in {"data", "study", "prompts", "annotate", "runs", "evaluation", "exports", "members"}:
+        if tab not in {"data", "study", "prompts", "experiments", "annotate", "runs", "evaluation", "exports", "members"}:
             raise HTTPException(404, "Page not found")
         manager = request.state.manager
         if not manager and tab != "annotate":
@@ -239,13 +306,59 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         selections = list(session.scalars(select(Selection).where(Selection.project_id == project_id).order_by(Selection.created.desc())))
         assignments = list(session.scalars(select(Assignment).where(Assignment.project_id == project_id, Assignment.user_id == request.state.user.id).order_by(Assignment.created).limit(500)))
         jobs = list(session.scalars(select(Job).where(Job.project_id == project_id).order_by(Job.created.desc()).limit(100))) if manager else []
+        prompt_test_jobs = [job for job in jobs if job.kind == "annotation" and job.config.get("run_type") == "development_prompt_test"]
+        development_selection_ids = {selection.id for selection in selections if selection.purpose == "development"}
+        development_jobs = [job for job in jobs if job.kind == "annotation"
+                            and job.config.get("selection_id") in development_selection_ids]
+        experiments = list(session.scalars(select(Experiment).where(
+            Experiment.project_id == project_id
+        ).order_by(Experiment.created.desc()))) if manager else []
+        experiment_runs = {}
+        experiment_run_choices = {}
+        if experiments:
+            pairs = session.execute(select(ExperimentRun, Job).join(Job, Job.id == ExperimentRun.job_id)
+                                    .where(ExperimentRun.experiment_id.in_([experiment.id for experiment in experiments]))
+                                    .order_by(ExperimentRun.experiment_id, ExperimentRun.position))
+            for membership, run in pairs:
+                experiment_runs.setdefault(membership.experiment_id, []).append((membership, run))
+            for experiment in experiments:
+                included = {membership.job_id for membership, _ in experiment_runs.get(experiment.id, [])}
+                experiment_run_choices[experiment.id] = [job for job in development_jobs
+                    if job.id not in included
+                    and job.config.get("selection_id") == experiment.selection_id
+                    and job.config.get("record_ids") == experiment.record_ids]
         members = list(session.execute(select(Member, User).join(User, Member.user_id == User.id).where(Member.project_id == project_id)))
         owner = session.get(User, project.owner_id)
         people = [owner] + [u for _, u in members if u.id != project.owner_id]
         evaluations = list(session.scalars(select(Evaluation).where(Evaluation.project_id == project_id).order_by(Evaluation.created.desc()))) if manager else []
         return page(request, "project.html", project=project, tab=tab, manager=manager, datasets=datasets,
                     versions=versions, studies=studies, selections=selections, assignments=assignments, jobs=jobs,
-                    members=members, people=people, evaluations=evaluations)
+                    members=members, people=people, evaluations=evaluations, prompt_test_jobs=prompt_test_jobs,
+                    development_jobs=development_jobs, experiments=experiments, experiment_runs=experiment_runs,
+                    experiment_run_choices=experiment_run_choices)
+
+    @app.post("/p/{project_id}/experiments")
+    async def new_experiment(project_id: str, request: Request, session: Session = Depends(context)):
+        project_access(session, request, project_id, True)
+        form = await request.form()
+        baseline = scoped(session, Job, str(form["baseline_job_id"]), project_id)
+        experiment = create_experiment(session, project_id, str(form.get("name", "")),
+                                       str(form.get("description", "")), baseline)
+        audit(session, "experiment_created", project_id, request.state.user.id,
+              experiment_id=experiment.id, baseline_job_id=baseline.id)
+        return redirect(f"/p/{project_id}?tab=experiments")
+
+    @app.post("/p/{project_id}/experiments/{experiment_id}/runs")
+    async def include_experiment_run(project_id: str, experiment_id: str, request: Request,
+                                     session: Session = Depends(context)):
+        project_access(session, request, project_id, True)
+        experiment = scoped(session, Experiment, experiment_id, project_id)
+        form = await request.form()
+        job = scoped(session, Job, str(form["job_id"]), project_id)
+        membership = add_experiment_run(session, project_id, experiment, job)
+        audit(session, "experiment_run_added", project_id, request.state.user.id,
+              experiment_id=experiment.id, job_id=job.id, position=membership.position)
+        return redirect(f"/p/{project_id}?tab=experiments")
 
     @app.post("/p/{project_id}/members")
     async def add_member(project_id: str, request: Request, session: Session = Depends(context)):
@@ -332,8 +445,16 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         project = project_access(session, request, project_id, True)
         form = await request.form()
         config = deepcopy(project.draft)
-        for key in ("system_prompt", "user_prompt"):
-            config[key] = str(form[key])
+        if form.get("prompt_sections"):
+            try:
+                config["prompt_sections"] = json.loads(str(form["prompt_sections"]))
+            except json.JSONDecodeError as exc:
+                raise ValueError("Prompt sections must be valid JSON") from exc
+        else:
+            # Older clients can still save the original single-template fields.
+            config.pop("prompt_sections", None)
+            for key in ("system_prompt", "user_prompt"):
+                config[key] = str(form[key])
         config["metadata_keys"] = [x.strip() for x in str(form.get("metadata_keys", "")).split(",") if x.strip()]
         config["example_ids"] = str(form.get("example_ids", "")).split()
         save_draft(session, project, config, int(str(form["revision"])))
@@ -351,6 +472,27 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         study = scoped(session, Study, study_id, project_id)
         return JSONResponse(study.config, headers={"Content-Disposition": 'attachment; filename="study.json"'})
 
+    @app.get("/p/{project_id}/study/compare")
+    async def compare_studies(project_id: str, request: Request, left: str, right: str,
+                              session: Session = Depends(context)):
+        project = project_access(session, request, project_id, True)
+        if left == right:
+            raise ValueError("Choose two different codebook versions to compare")
+
+        def configuration(version_id: str) -> tuple[str, dict[str, Any]]:
+            if version_id == "draft":
+                return f"Draft (revision {project.revision})", project.draft
+            study = scoped(session, Study, version_id, project_id)
+            return f"v{study.number} - {study.config['name']} ({study.sha256})", study.config
+
+        left_label, left_config = configuration(left)
+        right_label, right_config = configuration(right)
+        left_text = json.dumps(left_config, indent=2, ensure_ascii=False, sort_keys=True).splitlines()
+        right_text = json.dumps(right_config, indent=2, ensure_ascii=False, sort_keys=True).splitlines()
+        diff = "\n".join(unified_diff(left_text, right_text, fromfile=left_label, tofile=right_label, lineterm=""))
+        return page(request, "study_compare.html", project=project, left=left_label, right=right_label,
+                    identical=left_config == right_config, changes=diff or "No differences.")
+
     @app.get("/p/{project_id}/project-config.json")
     async def download_project_config(project_id: str, request: Request, session: Session = Depends(context)):
         """Export reusable task setup without text, labels, or API keys."""
@@ -367,16 +509,64 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
     async def prompt_preview(project_id: str, request: Request, session: Session = Depends(context)):
         project = project_access(session, request, project_id, True)
         form = await request.form()
-        record = project_record(session, project_id, str(form["record_id"]))
+        record_id = str(form["record_id"])
+        mark_examples(session, project_id, [record_id], "prompt_preview_target")
+        target = project_record(session, project_id, record_id)
         config = deepcopy(project.draft)
-        config["examples"] = [{"record_id": r.id, "text": r.text, "text_sha256": r.text_hash} for r in [project_record(session, project_id, rid) for rid in config["example_ids"]]]
-        return page(request, "detail.html", project=project, title="Rendered prompt preview", detail=render(config, record.text, record.metadata_json))
+        examples = mark_examples(session, project_id, config["example_ids"], "prompt_preview_example")
+        config["examples"] = [example for example in examples
+                               if example["record_id"] != target.id and example["text_sha256"] != target.text_hash]
+        return page(request, "detail.html", project=project, title="Rendered prompt preview", detail=render(config, target.text, target.metadata_json, target.id, target.text_hash))
 
     def provider_from(form) -> dict[str, Any]:
         config = {"provider": str(form["provider"]), "model": str(form["model"]), "generation": json.loads(str(form.get("generation", "{}")))}
         if form.get("input_price") and form.get("output_price"):
             config["pricing"] = {"input_per_million": float(form["input_price"]), "output_per_million": float(form["output_price"])}
         return settings(config)
+
+    @app.post("/p/{project_id}/prompt-test")
+    async def prompt_test(project_id: str, request: Request, session: Session = Depends(context)):
+        project = project_access(session, request, project_id, True)
+        form = await request.form()
+        study = scoped(session, Study, str(form["study_id"]), project_id)
+        selection = scoped(session, Selection, str(form["selection_id"]), project_id)
+        job = plan_prompt_test(session, project, study, selection, provider_from(form), int(str(form.get("limit", "5"))))
+        audit(session, "development_prompt_test_prepared", project_id, request.state.user.id,
+              job_id=job.id, selection_id=selection.id, study_id=study.id)
+        return redirect(f"/p/{project_id}/jobs/{job.id}")
+
+    @app.get("/p/{project_id}/prompt-test/compare")
+    async def compare_prompt_tests(project_id: str, request: Request, left: str, right: str,
+                                   session: Session = Depends(context)):
+        project = project_access(session, request, project_id, True)
+        if left == right:
+            raise ValueError("Choose two different prompt tests")
+        first, second = scoped(session, Job, left, project_id), scoped(session, Job, right, project_id)
+        if any(job.kind != "annotation" or job.config.get("run_type") != "development_prompt_test"
+               for job in (first, second)):
+            raise ValueError("Both jobs must be development prompt tests")
+        first_config, second_config = first.config, second.config
+        if (first_config.get("selection_id") != second_config.get("selection_id")
+                or first_config.get("record_ids") != second_config.get("record_ids")):
+            raise ValueError("Prompt tests must use the same frozen development selection and identical record order")
+        if first_config.get("study_sha256") != second_config.get("study_sha256"):
+            raise ValueError("Prompt tests must use the same published codebook version")
+        items_by_job = {}
+        for job in (first, second):
+            items_by_job[job.id] = {item.record_id: item for item in session.scalars(
+                select(Item).where(Item.job_id == job.id)
+            )}
+        rows = []
+        for record_id in first_config["record_ids"]:
+            record = project_record(session, project_id, record_id)
+            pair = [items_by_job[job.id].get(record_id) for job in (first, second)]
+            outcome_keys = {"values", "errors", "error", "error_type", "abstention_reason", "refusal_reason"}
+            outcomes = [({key: item.result.get(key) for key in outcome_keys if key in item.result}
+                         if item else None) for item in pair]
+            rows.append({"record": record, "left": pair[0], "right": pair[1],
+                         "same_outcome": bool(pair[0] and pair[1] and pair[0].status == pair[1].status
+                                               and outcomes[0] == outcomes[1])})
+        return page(request, "prompt_compare.html", project=project, left=first, right=second, rows=rows)
 
     @app.post("/p/{project_id}/draft-ai")
     async def draft_ai(project_id: str, request: Request, session: Session = Depends(context)):
@@ -433,11 +623,14 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         return redirect(f"/p/{project_id}/jobs/{job.id}")
 
     @app.get("/p/{project_id}/jobs/{job_id}")
-    async def job_page(project_id: str, job_id: str, request: Request, session: Session = Depends(context)):
+    async def job_page(project_id: str, job_id: str, request: Request, record_id: str | None = None,
+                       session: Session = Depends(context)):
         project = project_access(session, request, project_id, True)
         job = scoped(session, Job, job_id, project_id)
         items = list(session.scalars(select(Item).where(Item.job_id == job.id).order_by(Item.created)))
-        return page(request, "job.html", project=project, job=job, items=items[:200], counts=dict(Counter(i.status for i in items)))
+        return page(request, "job.html", project=project, job=job,
+                    items=items[:200], counts=dict(Counter(i.status for i in items)),
+                    prompt_inspection=prompt_test_inspection(session, job, record_id))
 
     @app.post("/p/{project_id}/jobs/{job_id}/action")
     async def job_action(project_id: str, job_id: str, request: Request, session: Session = Depends(context)):
@@ -474,9 +667,21 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         item = session.get(Item, item_id)
         if not item:
             raise HTTPException(404, "Item not found")
-        scoped(session, Job, item.job_id, project_id)
+        job = scoped(session, Job, item.job_id, project_id)
         attempts = [{"id": a.id, "number": a.number, "status": a.status, "request": a.request, "response": a.response} for a in session.scalars(select(Attempt).where(Attempt.item_id == item.id).order_by(Attempt.number))]
-        return page(request, "detail.html", project=project, title="Request attempts", detail={"item_id": item.id, "status": item.status, "attempts": attempts})
+        outcome_labels = {
+            "success": "Valid structured response",
+            "invalid": "Invalid structured response",
+            "refused": "Provider refusal",
+            "abstained": "Model abstention",
+            "api_failure": "Provider request failure",
+            "ambiguous": "Ambiguous provider outcome",
+            "failed": "Processing failure",
+            "pending": "Pending",
+            "inflight": "In progress",
+        }
+        return page(request, "item.html", project=project, job=job, item=item, attempts=attempts,
+                    outcome_label=outcome_labels.get(item.status, item.status.title()))
 
     @app.post("/p/{project_id}/items/{item_id}/review")
     async def review(project_id: str, item_id: str, request: Request, session: Session = Depends(context)):

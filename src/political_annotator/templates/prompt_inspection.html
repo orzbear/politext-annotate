@@ -1,0 +1,54 @@
+<section class="card" aria-label="Prompt test input breakdown">
+  <h2>Test request breakdown</h2>
+  <p>Inspect each selected target before starting. The sample and request configuration are frozen for this test.</p>
+  <form method="get" action="/p/{{ project.id }}/jobs/{{ job.id }}">
+    <label>Target record in sample
+      <select name="record_id">
+        {% for record in prompt_inspection.records %}
+        <option value="{{ record.id }}" {% if record.id == prompt_inspection.record_id %}selected{% endif %}>{{ record.external_id }} · {{ loop.index }} of {{ prompt_inspection.sample_count }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button class="secondary">Inspect target</button>
+  </form>
+  <p>Record ID <code>{{ prompt_inspection.record_id }}</code> · source ID <code>{{ prompt_inspection.external_id }}</code></p>
+  <p>Prompt version <code>{{ prompt_inspection.prompt_version }}</code> · prompt SHA-256 <code>{{ prompt_inspection.prompt_sha256 }}</code></p>
+  <p>Rendered-request SHA-256 for this record <code>{{ prompt_inspection.request_sha256 }}</code></p>
+  <p>Prompt version <code>{{ prompt_inspection.prompt_version }}</code> · prompt SHA-256 <code>{{ prompt_inspection.prompt_sha256 }}</code></p>
+  <p>Rendered-request SHA-256 for this record <code>{{ prompt_inspection.request_sha256 }}</code></p>
+
+  <details open>
+    <summary>Selected text</summary>
+    <pre>{{ prompt_inspection.text }}</pre>
+  </details>
+  <details>
+    <summary>Record metadata</summary>
+    <pre>{{ prompt_inspection.metadata|tojson(indent=2) }}</pre>
+    <h3>Metadata sent to the model</h3>
+    <pre>{{ prompt_inspection.metadata_sent|tojson(indent=2) }}</pre>
+  </details>
+  <details>
+    <summary>Examples supplied</summary>
+    <pre>{{ prompt_inspection.examples|tojson(indent=2) }}</pre>
+  </details>
+  <details>
+    <summary>Codebook supplied</summary>
+    <pre>{{ prompt_inspection.codebook|tojson(indent=2) }}</pre>
+  </details>
+  <details>
+    <summary>Other prompt context</summary>
+    <pre>{{ prompt_inspection.context|tojson(indent=2) }}</pre>
+    <p>Document and retrieved context are not configured for this test.</p>
+  </details>
+  <details>
+    <summary>Provider and model settings</summary>
+    <p>Provider: <code>{{ prompt_inspection.provider }}</code></p>
+    <p>Model: <code>{{ prompt_inspection.model }}</code></p>
+    <h3>Generation settings</h3>
+    <pre>{{ prompt_inspection.generation_settings|tojson(indent=2) }}</pre>
+  </details>
+  <details>
+    <summary>Exact rendered request and output schema</summary>
+    <pre>{{ prompt_inspection.request|tojson(indent=2) }}</pre>
+  </details>
+</section>

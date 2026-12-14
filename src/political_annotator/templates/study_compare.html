@@ -1,0 +1,9 @@
+{% extends 'base.html' %}{% block content %}
+<a href="/p/{{ project.id }}?tab=study">Back to Codebook &amp; schema</a>
+<h1>Codebook version comparison</h1>
+<section class="card">
+  <h2>{{ left }} → {{ right }}</h2>
+  {% if identical %}<p>The selected configurations are identical.</p>{% else %}<p>Changes are shown below. Drafts are compared at their current saved revision.</p>{% endif %}
+  <pre>{{ changes }}</pre>
+</section>
+{% endblock %}

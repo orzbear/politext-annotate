@@ -1,15 +1,23 @@
 from __future__ import annotations
 
+import hashlib
+import io
 import json
+import os
 import re
+import uuid
+import zipfile
+from copy import deepcopy
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from political_annotator.app import create_app
 from political_annotator.db import (
     Assignment,
+    Attempt,
     Dataset,
     DatasetVersion,
     Evaluation,
@@ -21,12 +29,27 @@ from political_annotator.db import (
     Study,
     User,
     database,
+    digest,
     migrate,
 )
 from political_annotator.security import hash_password
+from political_annotator.services import rendered_request_hash
 from political_annotator.worker import tick
 
 CSV = Path(__file__).parent / "fixtures" / "sample_corpus.csv"
+
+
+@pytest.fixture(params=["sqlite", "postgresql"])
+def workflow_database_url(request, tmp_path):
+    if request.param == "sqlite":
+        return f"sqlite:///{tmp_path / 'workflow.db'}"
+    url = os.environ.get("PTA_TEST_POSTGRES_URL")
+    if not url:
+        pytest.skip("Set PTA_TEST_POSTGRES_URL to an isolated disposable PostgreSQL test database")
+    database_name = url.rsplit("/", 1)[-1].split("?", 1)[0]
+    if not database_name.endswith("_test"):
+        pytest.fail("PTA_TEST_POSTGRES_URL must point to a database whose name ends in _test")
+    return url
 
 
 def csrf(factory, user_id: str) -> str:
@@ -38,12 +61,13 @@ def csrf(factory, user_id: str) -> str:
         return login.csrf
 
 
-def test_complete_csv_to_ai_evaluation_and_export_workflow(tmp_path, monkeypatch) -> None:
+def test_complete_csv_to_ai_evaluation_and_export_workflow(tmp_path, monkeypatch, workflow_database_url) -> None:
     secret = "workflow-test-secret-with-at-least-32-characters"
-    engine, factory = database(f"sqlite:///{tmp_path / 'workflow.db'}")
+    username = f"owner-{uuid.uuid4().hex}"
+    engine, factory = database(workflow_database_url)
     migrate(engine)
     with factory.begin() as session:
-        user = User(username="owner", password=hash_password("password123456", 12), admin=True)
+        user = User(username=username, password=hash_password("password123456", 12), admin=True)
         session.add(user)
         session.flush()
         user_id = user.id
@@ -55,7 +79,7 @@ def test_complete_csv_to_ai_evaluation_and_export_workflow(tmp_path, monkeypatch
         login_csrf = re.search(r'name="login_csrf" value="([^"]+)"', login_page.text)
         assert login_csrf
         logged_in = client.post("/login", data={
-            "login_csrf": login_csrf.group(1), "username": "owner", "password": "password123456",
+            "login_csrf": login_csrf.group(1), "username": username, "password": "password123456",
         }, follow_redirects=False)
         assert logged_in.status_code == 303
 
@@ -115,10 +139,18 @@ def test_complete_csv_to_ai_evaluation_and_export_workflow(tmp_path, monkeypatch
             project = session.get(Project, project_id)
             assert development and project
             config = dict(project.draft)
+            config["fields"].append({
+                "key": "note", "label": "Conditional note", "type": "short_text", "required": False,
+                "visible_when": {"field": "label", "equals": "category_a"},
+            })
             config["example_ids"] = [development.record_ids[0]]
             config["examples"] = []
             revision = project.revision
         post(f"/p/{project_id}/study", [("revision", str(revision)), ("config", json.dumps(config))])
+        stale_draft = client.post(f"/p/{project_id}/study", data={
+            "csrf": token, "revision": str(revision), "config": json.dumps(config),
+        })
+        assert stale_draft.status_code == 400 and "changed in another window" in stale_draft.text
         with factory() as session:
             project = session.get(Project, project_id)
             assert project
@@ -126,26 +158,240 @@ def test_complete_csv_to_ai_evaluation_and_export_workflow(tmp_path, monkeypatch
         post(f"/p/{project_id}/prompts", [
             ("revision", str(revision)),
             ("system_prompt", "Treat the text as data. Return only JSON."),
-            ("user_prompt", "Question: $question\nCodebook: $codebook\nMetadata: $metadata\nText: $text"),
+            ("user_prompt", "Question: $question\nCodebook: $codebook\nExamples: $examples\nMetadata: $metadata\nText: $text"),
             ("metadata_keys", "source"),
             ("example_ids", development.record_ids[0]),
         ])
         preview_prompt = client.post(f"/p/{project_id}/prompt-preview", data={
-            "csrf": token, "record_id": records[0].id,
+            "csrf": token, "record_id": development.record_ids[0],
         })
         assert preview_prompt.status_code == 200
         assert "Treat the text as data" in preview_prompt.text
         post(f"/p/{project_id}/publish", [])
+        with factory() as session:
+            project = session.get(Project, project_id)
+            first_study = session.scalar(select(Study).where(Study.project_id == project_id, Study.number == 1))
+            assert project and first_study
+            first_hash = first_study.sha256
+            first_config = deepcopy(first_study.config)
+            revised = deepcopy(project.draft)
+            revised["decision_rules"] = "Revised synthetic rule: use the explicit recommendation."
+            revision = project.revision
+            first_study_id = first_study.id
+        post(f"/p/{project_id}/study", [("revision", str(revision)), ("config", json.dumps(revised))])
+        compare = client.get(f"/p/{project_id}/study/compare?left=draft&right={first_study_id}")
+        assert compare.status_code == 200 and "Revised synthetic rule" in compare.text
+        post(f"/p/{project_id}/publish", [])
+        with factory() as session:
+            first_study = session.get(Study, first_study_id)
+            second_study = session.scalar(select(Study).where(Study.project_id == project_id, Study.number == 2))
+            assert first_study and second_study
+            assert first_study.config == first_config and first_study.sha256 == first_hash
+            assert second_study.sha256 == digest(second_study.config) and second_study.sha256 != first_hash
+            second_study_id = second_study.id
+        published_compare = client.get(
+            f"/p/{project_id}/study/compare?left={first_study_id}&right={second_study_id}"
+        )
+        assert published_compare.status_code == 200 and "Revised synthetic rule" in published_compare.text
         post(f"/p/{project_id}/selections", [("name", "Held out"), ("version_id", version.id),
                                                ("purpose", "heldout"), ("count", "1"), ("seed", "11")])
         post(f"/p/{project_id}/selections", [("name", "Annotation"), ("version_id", version.id),
                                                ("purpose", "annotation"), ("count", "2"), ("seed", "12")])
 
-        with factory() as session:
-            study = session.scalar(select(Study).where(Study.project_id == project_id))
+        with factory.begin() as session:
+            study = session.scalar(select(Study).where(Study.project_id == project_id).order_by(Study.number).limit(1))
+            development_selection = session.scalar(select(Selection).where(
+                Selection.project_id == project_id, Selection.purpose == "development"))
+            heldout_selection = session.scalar(select(Selection).where(
+                Selection.project_id == project_id, Selection.purpose == "heldout"))
             annotation_selection = session.scalar(select(Selection).where(Selection.project_id == project_id,
                                                                             Selection.purpose == "annotation"))
-            assert study and annotation_selection
+            assert study and development_selection and heldout_selection and annotation_selection
+            project = session.get(Project, project_id)
+            assert project
+            saved_prompt = project.draft["user_prompt"]
+            prompt_revision = project.revision
+            heldout_record = session.get(Record, heldout_selection.record_ids[0])
+            assert heldout_record
+            duplicate_record = Record(version_id=version.id, external_id="duplicate-heldout-text",
+                                      text=heldout_record.text, text_hash=heldout_record.text_hash,
+                                      position=99, metadata_json=heldout_record.metadata_json)
+            session.add(duplicate_record)
+            session.flush()
+            duplicate_record_id = duplicate_record.id
+            development_record = session.get(Record, development_selection.record_ids[0])
+            assert development_record
+            development_duplicate = Record(version_id=version.id, external_id="duplicate-development-text",
+                                           text=development_record.text, text_hash=development_record.text_hash,
+                                           position=98, metadata_json=development_record.metadata_json)
+            session.add(development_duplicate)
+            session.flush()
+            development_duplicate_id = development_duplicate.id
+            development_record_id = development_record.id
+            valid_development_ids = list(development_selection.record_ids)
+            original_draft = deepcopy(project.draft)
+            project.draft = {**project.draft, "example_ids": [heldout_record.id]}
+        for forbidden_record_id in (heldout_record.id, duplicate_record_id):
+            rejected_preview = client.post(f"/p/{project_id}/prompt-preview", data={
+                "csrf": token, "record_id": forbidden_record_id,
+            })
+            assert rejected_preview.status_code == 400
+        rejected_drafting = client.post(f"/p/{project_id}/draft-ai", data={
+            "csrf": token, "provider": "openai", "model": "test-model",
+            "generation": '{"max_output_tokens": 128}',
+        })
+        assert rejected_drafting.status_code == 400
+        with factory.begin() as session:
+            project = session.get(Project, project_id)
+            development_selection = session.get(Selection, development_selection.id)
+            assert project and development_selection
+            project.draft = {**original_draft, "example_ids": [development_record_id, development_duplicate_id]}
+            development_selection.record_ids = [development_record_id, development_duplicate_id]
+        rejected_duplicate_examples = client.post(f"/p/{project_id}/draft-ai", data={
+            "csrf": token, "provider": "openai", "model": "test-model",
+            "generation": '{"max_output_tokens": 128}',
+        })
+        assert rejected_duplicate_examples.status_code == 400
+        with factory.begin() as session:
+            project = session.get(Project, project_id)
+            development_selection = session.get(Selection, development_selection.id)
+            assert project and development_selection
+            project.draft = {**original_draft, "example_ids": [duplicate_record_id]}
+            development_selection.record_ids = valid_development_ids
+        rejected_duplicate_drafting = client.post(f"/p/{project_id}/draft-ai", data={
+            "csrf": token, "provider": "openai", "model": "test-model",
+            "generation": '{"max_output_tokens": 128}',
+        })
+        assert rejected_duplicate_drafting.status_code == 400
+        with factory.begin() as session:
+            project = session.get(Project, project_id)
+            assert project
+            project.draft = original_draft
+        with factory() as session:
+            assert not session.scalar(select(Job).where(
+                Job.project_id == project_id, Job.kind == "drafting"))
+        before_prompt_tests = client.post(f"/p/{project_id}/prompt-test", data={
+            "csrf": token, "study_id": study.id, "selection_id": heldout_selection.id,
+            "provider": "openai", "model": "test-model",
+            "generation": '{"max_output_tokens": 128}', "limit": "1",
+        })
+        assert before_prompt_tests.status_code == 400
+        with factory.begin() as session:
+            development_selection = session.get(Selection, development_selection.id)
+            assert development_selection
+            valid_record_ids = list(development_selection.record_ids)
+            development_selection.record_ids = [development_record_id, development_duplicate_id]
+        rejected_duplicate_batch = client.post(f"/p/{project_id}/prompt-test", data={
+            "csrf": token, "study_id": study.id, "selection_id": development_selection.id,
+            "provider": "openai", "model": "test-model",
+            "generation": '{"max_output_tokens": 128}', "limit": "2",
+        })
+        assert rejected_duplicate_batch.status_code == 400
+        with factory.begin() as session:
+            development_selection = session.get(Selection, development_selection.id)
+            assert development_selection
+            development_selection.record_ids = [duplicate_record_id]
+        rejected_duplicate_test = client.post(f"/p/{project_id}/prompt-test", data={
+            "csrf": token, "study_id": study.id, "selection_id": development_selection.id,
+            "provider": "openai", "model": "test-model",
+            "generation": '{"max_output_tokens": 128}', "limit": "1",
+        })
+        assert rejected_duplicate_test.status_code == 400
+        with factory.begin() as session:
+            development_selection = session.get(Selection, development_selection.id)
+            assert development_selection
+            development_selection.record_ids = valid_record_ids
+        with factory() as session:
+            assert not session.scalar(select(Job).where(
+                Job.project_id == project_id, Job.config["run_type"].as_string() == "development_prompt_test"))
+        prompt_test = client.post(f"/p/{project_id}/prompt-test", data={
+            "csrf": token, "study_id": study.id, "selection_id": development_selection.id,
+            "provider": "openai", "model": "test-model",
+            "generation": '{"max_output_tokens": 128}', "limit": "1",
+        }, follow_redirects=False)
+        assert prompt_test.status_code == 303
+        prompt_test_id = prompt_test.headers["location"].rsplit("/", 1)[-1]
+        prompt_test_page = client.get(prompt_test.headers["location"])
+        assert prompt_test_page.status_code == 200
+        for label in ("Test request breakdown", "Selected text", "Record metadata", "Examples supplied",
+                      "Codebook supplied", "Other prompt context", "Provider and model settings",
+                      "Generation settings", "Exact rendered request and output schema"):
+            assert label in prompt_test_page.text
+        with factory() as session:
+            prompt_test_job = session.get(Job, prompt_test_id)
+            prompt_target = session.get(Record, development_selection.record_ids[0])
+            assert prompt_test_job and prompt_test_job.status == "preview"
+            assert prompt_target and prompt_target.text in prompt_test_page.text
+            assert prompt_test_job.config["run_type"] == "development_prompt_test"
+            assert prompt_test_job.config["prompt_draft_revision"] == prompt_revision
+            assert prompt_test_job.config["study"]["user_prompt"] == saved_prompt
+            assert prompt_test_job.config["selection_id"] == development_selection.id
+            assert len(prompt_test_job.config["record_ids"]) == 1
+            assert prompt_test_job.config["prompt_version"] == (
+                "prompt-" + prompt_test_job.config["prompt_sha256"][:16]
+            )
+            assert set(prompt_test_job.config["request_sha256_by_record"]) == set(prompt_test_job.config["record_ids"])
+            expected_test_hash = rendered_request_hash(
+                prompt_test_job.config["provider"], prompt_test_job.config["preview"]
+            )
+            assert prompt_test_job.config["request_sha256_by_record"][development_selection.record_ids[0]] == expected_test_hash
+            assert "Examples: []" in prompt_test_job.config["preview"]["user"]
+        post(f"/p/{project_id}/jobs/{prompt_test_id}/action", [("action", "start")])
+        assert tick(factory, lambda _config, _request: {"complete": True, "values": {"label": "category_a"}})
+        with factory() as session:
+            prompt_attempt = session.scalar(select(Attempt).join(Item).where(Item.job_id == prompt_test_id))
+            assert prompt_attempt and "Examples: []" in prompt_attempt.request["user"]
+            prompt_test_job = session.get(Job, prompt_test_id)
+            assert prompt_test_job
+            assert prompt_attempt.response["prompt_version"] == prompt_test_job.config["prompt_version"]
+            assert prompt_attempt.response["prompt_sha256"] == prompt_test_job.config["prompt_sha256"]
+            assert prompt_attempt.response["request_sha256"] == prompt_test_job.config["request_sha256_by_record"][development_selection.record_ids[0]]
+            project = session.get(Project, project_id)
+            assert project
+            prompt_variant = deepcopy(project.draft)
+            prompt_variant["system_prompt"] += "\nUse the revised response rule."
+            variant_revision = project.revision
+        saved_variant = client.post(f"/p/{project_id}/prompts", data={
+            "csrf": token, "revision": str(variant_revision),
+            "system_prompt": prompt_variant["system_prompt"],
+            "user_prompt": prompt_variant["user_prompt"],
+            "metadata_keys": ", ".join(prompt_variant["metadata_keys"]),
+            "example_ids": " ".join(prompt_variant["example_ids"]),
+        }, follow_redirects=False)
+        assert saved_variant.status_code == 303
+        second_prompt_test = client.post(f"/p/{project_id}/prompt-test", data={
+            "csrf": token, "study_id": study.id, "selection_id": development_selection.id,
+            "provider": "openai", "model": "test-model",
+            "generation": '{"max_output_tokens": 128}', "limit": "1",
+        }, follow_redirects=False)
+        assert second_prompt_test.status_code == 303
+        second_prompt_test_id = second_prompt_test.headers["location"].rsplit("/", 1)[-1]
+        post(f"/p/{project_id}/jobs/{second_prompt_test_id}/action", [("action", "start")])
+        assert tick(factory, lambda _config, _request: {"complete": True, "values": {"label": "category_b"}})
+        comparison = client.get(
+            f"/p/{project_id}/prompt-test/compare?left={prompt_test_id}&right={second_prompt_test_id}"
+        )
+        assert comparison.status_code == 200
+        assert "Development prompt comparison" in comparison.text
+        with factory() as session:
+            first_prompt_job = session.get(Job, prompt_test_id)
+            second_prompt_job = session.get(Job, second_prompt_test_id)
+            assert first_prompt_job and second_prompt_job
+            assert first_prompt_job.config["record_ids"] == second_prompt_job.config["record_ids"]
+            assert first_prompt_job.config["prompt_sha256"] != second_prompt_job.config["prompt_sha256"]
+        with factory.begin() as session:
+            second_prompt_job = session.get(Job, second_prompt_test_id)
+            assert second_prompt_job
+            original_selection_id = second_prompt_job.config["selection_id"]
+            second_prompt_job.config = {**second_prompt_job.config, "selection_id": "different-development-selection"}
+        mismatched_sample = client.get(
+            f"/p/{project_id}/prompt-test/compare?left={prompt_test_id}&right={second_prompt_test_id}"
+        )
+        assert mismatched_sample.status_code == 400
+        with factory.begin() as session:
+            second_prompt_job = session.get(Job, second_prompt_test_id)
+            assert second_prompt_job
+            second_prompt_job.config = {**second_prompt_job.config, "selection_id": original_selection_id}
         post(f"/p/{project_id}/assign", [("study_id", study.id), ("selection_id", annotation_selection.id),
                                            ("user_id", user_id)])
         with factory() as session:
@@ -170,10 +416,18 @@ def test_complete_csv_to_ai_evaluation_and_export_workflow(tmp_path, monkeypatch
         }, follow_redirects=False)
         assert run.status_code == 303
         run_id = run.headers["location"].rsplit("/", 1)[-1]
+        run_page = client.get(f"/p/{project_id}/jobs/{run_id}")
+        assert run_page.status_code == 200
+        assert "Published codebook used" in run_page.text and study.sha256 in run_page.text
+        assert f"/study/{study.id}.json" in run_page.text
         post(f"/p/{project_id}/jobs/{run_id}/action", [("action", "start")])
         with factory() as session:
             job = session.get(Job, run_id)
-            assert job and job.config["preview"]["schema"]["properties"]["label"]
+            assert job and job.config["study"] == study.config
+            assert job.config["study_sha256"] == study.sha256
+            assert job.config["prompt_version"] == "prompt-" + job.config["prompt_sha256"][:16]
+            assert set(job.config["request_sha256_by_record"]) == set(job.config["record_ids"])
+            assert job.config["preview"]["schema"]["properties"]["label"]
             assert "$text" not in job.config["preview"]["user"]
             assert "We support public transport." in job.config["preview"]["user"]
 
@@ -187,7 +441,12 @@ def test_complete_csv_to_ai_evaluation_and_export_workflow(tmp_path, monkeypatch
         with factory() as session:
             job = session.get(Job, run_id)
             assert job and job.status == "completed"
-            assert all(item.status == "success" for item in session.scalars(select(Item).where(Item.job_id == run_id)))
+            completed_items = list(session.scalars(select(Item).where(Item.job_id == run_id)))
+            assert all(item.status == "success" for item in completed_items)
+            for item in completed_items:
+                assert item.result["prompt_version"] == job.config["prompt_version"]
+                assert item.result["prompt_sha256"] == job.config["prompt_sha256"]
+                assert item.result["request_sha256"] == job.config["request_sha256_by_record"][item.record_id]
 
         post(f"/p/{project_id}/evaluate", [("study_id", study.id), ("selection_id", annotation_selection.id),
                                               ("reference_user_id", user_id), ("job_id", run_id)])
@@ -207,4 +466,29 @@ def test_complete_csv_to_ai_evaluation_and_export_workflow(tmp_path, monkeypatch
         download = client.get(f"/p/{project_id}/exports/{export_id}/research-package.zip")
         assert download.status_code == 200
         assert download.content[:2] == b"PK"
+        with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
+            names = set(archive.namelist())
+            assert names == {"annotations.csv", "annotations.jsonl", "study.json", "provenance.json", "manifest.json"}
+            manifest = json.loads(archive.read("manifest.json"))
+            provenance = json.loads(archive.read("provenance.json"))
+            exported_study = json.loads(archive.read("study.json"))
+            assert exported_study == study.config
+            assert exported_study["fields"][1]["visible_when"] == {"field": "label", "equals": "category_a"}
+            assert exported_study["fields"][1]["measurement_level"] == "text"
+            assert manifest["count"] == len(provenance["entries"]) == 2
+            assert manifest["source"] == "ai"
+            assert manifest["study_sha256"] == study.sha256
+            assert manifest["snapshot_sha256"] == digest(provenance)
+            for filename, expected_hash in manifest["sha256"].items():
+                assert filename in names
+                assert hashlib.sha256(archive.read(filename)).hexdigest() == expected_hash
+            exported_rows = [json.loads(line) for line in archive.read("annotations.jsonl").decode().splitlines()]
+            expected_provenance = {entry["record_id"]: entry for entry in provenance["entries"]}
+            assert len(exported_rows) == manifest["count"]
+            for row in exported_rows:
+                entry = expected_provenance[row["record_id"]]
+                assert row["provenance"] == entry
+                assert row["label_version"] == entry["item_id"]
+                assert row["text_sha256"]
+            assert len(provenance["evaluations"]) == 1
 

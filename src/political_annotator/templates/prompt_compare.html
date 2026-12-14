@@ -1,0 +1,11 @@
+{% extends 'base.html' %}
+{% block content %}
+<p class="eyebrow">Prompt Studio</p><h1>Development prompt comparison</h1>
+<p>Both runs use the same frozen development selection, record order, and published codebook. Compare their frozen prompt versions, request hashes, and item outcomes below.</p>
+<div class="grid">
+<section class="card"><h2>First configuration</h2><p>Job <a href="/p/{{ project.id }}/jobs/{{ left.id }}"><code>{{ left.id }}</code></a> · {{ left.status }}</p><p>Prompt version <code>{{ left.config.prompt_version }}</code></p><p>Prompt SHA-256 <code>{{ left.config.prompt_sha256 }}</code></p><p>Model {{ left.config.provider.provider }} / {{ left.config.provider.model }}</p><details><summary>Frozen prompt</summary><pre>{{ left.config.preview|tojson(indent=2) }}</pre></details></section>
+<section class="card"><h2>Second configuration</h2><p>Job <a href="/p/{{ project.id }}/jobs/{{ right.id }}"><code>{{ right.id }}</code></a> · {{ right.status }}</p><p>Prompt version <code>{{ right.config.prompt_version }}</code></p><p>Prompt SHA-256 <code>{{ right.config.prompt_sha256 }}</code></p><p>Model {{ right.config.provider.provider }} / {{ right.config.provider.model }}</p><details><summary>Frozen prompt</summary><pre>{{ right.config.preview|tojson(indent=2) }}</pre></details></section>
+</div>
+{% for row in rows %}<section class="card"><h2>Record {{ loop.index }} · {{ row.record.external_id }}</h2><p>{{ row.record.text }}</p><div class="grid">{% for job,item in [(left,row.left),(right,row.right)] %}<section><h3>{{ 'First' if loop.index == 1 else 'Second' }} run</h3>{% if item %}<p>Status: <strong>{{ item.status }}</strong></p><p>Request SHA-256 <code>{{ item.result.get('request_sha256','not available') }}</code></p><pre>{{ item.result|tojson(indent=2) }}</pre>{% else %}<p>Outcome not available yet.</p>{% endif %}</section>{% endfor %}</div><p>{{ 'Same status and structured result' if row.same_outcome else 'Different or incomplete outcomes' }}</p></section>{% endfor %}
+<p><a href="/p/{{ project.id }}?tab=prompts">Back to Prompts</a></p>
+{% endblock %}

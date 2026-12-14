@@ -88,12 +88,19 @@ def generate(config: dict[str, Any], request: dict[str, Any], send=transport) ->
         if "reasoning_effort" in generation:
             payload["reasoning"] = {"effort": generation["reasoning_effort"]}
         response = send("https://api.openai.com/v1/responses", {"Authorization": f"Bearer {key}"}, payload)
-        parts = [part.get("text", "") for entry in response.get("output", []) if entry.get("type") == "message"
-                 for part in entry.get("content", []) if part.get("type") == "output_text"]
+        content_parts = [part for entry in response.get("output", []) if entry.get("type") == "message"
+                         for part in entry.get("content", [])]
+        refusal_parts = [part.get("refusal", "") for part in content_parts if part.get("type") == "refusal"]
+        parts = [part.get("text", "") for part in content_parts if part.get("type") == "output_text"]
         content = "".join(parts)
         usage = response.get("usage", {})
         tokens = {"input": usage.get("input_tokens"), "output": usage.get("output_tokens")}
         complete = response.get("status") == "completed"
+        refusal_reason = "\n".join(text for text in refusal_parts if text) or None
+        incomplete = response.get("incomplete_details") or {}
+        refused = bool(refusal_parts) or incomplete.get("reason") == "content_filter"
+        if not refusal_reason and refused:
+            refusal_reason = "Provider blocked the response (content_filter)"
     else:
         gen = {"responseMimeType": "application/json", "responseJsonSchema": request["schema"], "maxOutputTokens": generation["max_output_tokens"]}
         if "temperature" in generation:
@@ -106,10 +113,15 @@ def generate(config: dict[str, Any], request: dict[str, Any], send=transport) ->
                    "contents": [{"role": "user", "parts": [{"text": request["user"]}]}], "generationConfig": gen}
         response = send(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", {"x-goog-api-key": key}, payload)
         candidate = (response.get("candidates") or [{}])[0]
+        finish_reason = candidate.get("finishReason")
+        block_reason = (response.get("promptFeedback") or {}).get("blockReason")
         content = "".join(p.get("text", "") for p in candidate.get("content", {}).get("parts", []) if not p.get("thought"))
         usage = response.get("usageMetadata", {})
         tokens = {"input": usage.get("promptTokenCount"), "output": usage.get("candidatesTokenCount")}
-        complete = candidate.get("finishReason") == "STOP"
+        refusal_code = finish_reason or block_reason
+        refused = refusal_code in {"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"}
+        refusal_reason = f"Provider blocked the response ({refusal_code})" if refused else None
+        complete = finish_reason == "STOP"
     try:
         parsed = json.loads(content)
     except (ValueError, TypeError):
@@ -117,4 +129,5 @@ def generate(config: dict[str, Any], request: dict[str, Any], send=transport) ->
     # Store provider output for research provenance; scrub a key if a provider echoes it.
     response = json.loads(json.dumps(response).replace(key, "[REDACTED]"))
     return {"raw": response, "values": parsed, "usage": tokens, "complete": complete,
+            "refused": refused, "refusal_reason": refusal_reason,
             "returned_model": response.get("model", response.get("modelVersion", model))}

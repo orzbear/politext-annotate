@@ -130,6 +130,27 @@ class Selection(Row):
     record_ids: Mapped[list[str]] = mapped_column(JSON)
 
 
+class Experiment(Row):
+    __tablename__ = "experiments"
+    __table_args__ = (UniqueConstraint("project_id", "name"),)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text, default="")
+    selection_id: Mapped[str] = mapped_column(ForeignKey("selections.id"))
+    record_ids: Mapped[list[str]] = mapped_column(JSON)
+
+
+class ExperimentRun(Row):
+    __tablename__ = "experiment_runs"
+    __table_args__ = (
+        UniqueConstraint("experiment_id", "job_id"),
+        UniqueConstraint("experiment_id", "position"),
+    )
+    experiment_id: Mapped[str] = mapped_column(ForeignKey("experiments.id"), index=True)
+    job_id: Mapped[str] = mapped_column(ForeignKey("jobs.id"), index=True)
+    position: Mapped[int] = mapped_column(Integer)
+
+
 class ExampleUse(Row):
     __tablename__ = "example_uses"
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
@@ -219,18 +240,28 @@ def database(url: str | None = None):
 
 
 def migrate(engine) -> None:
-    """Explicit initial migration. Subsequent releases must add numbered migrations."""
+    """Create the initial schema and apply numbered, transactional upgrades."""
     with engine.begin() as connection:
         if engine.dialect.name == "postgresql":
             connection.exec_driver_sql("SELECT pg_advisory_xact_lock(726401)")
         Migration.__table__.create(connection, checkfirst=True)
         with Session(bind=connection) as session:
-            versions = list(session.query(Migration.version).all())
-            if any(version != 1 for (version,) in versions):
+            versions = {version for (version,) in session.query(Migration.version).all()}
+            if any(version > 2 for version in versions):
                 raise ValueError("Database schema is newer than this application")
+            if any(version not in {1, 2} for version in versions):
+                raise ValueError("Database schema has an unsupported migration history")
             if not versions:
                 Base.metadata.create_all(connection)
                 session.add(Migration(version=1))
+                session.flush()
+                versions.add(1)
+            if 1 not in versions:
+                raise ValueError("Database schema has an unsupported migration history")
+            if 2 not in versions:
+                Experiment.__table__.create(connection, checkfirst=True)
+                ExperimentRun.__table__.create(connection, checkfirst=True)
+                session.add(Migration(version=2))
                 session.flush()
 
 

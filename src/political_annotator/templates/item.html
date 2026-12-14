@@ -1,0 +1,26 @@
+{% extends 'base.html' %}{% block content %}
+<a href="/p/{{ project.id }}/jobs/{{ job.id }}">Back to {{ 'prompt test' if job.config.get('run_type') == 'development_prompt_test' else 'job' }}</a>
+<h1>Response inspection</h1>
+<section class="card">
+  <p>Record <code>{{ item.record_id or 'n/a' }}</code></p>
+  <p>Outcome: <strong>{{ outcome_label }}</strong> (<code>{{ item.status }}</code>)</p>
+  {% if item.result.get('prompt_version') %}<p>Prompt version <code>{{ item.result.prompt_version }}</code> · prompt SHA-256 <code>{{ item.result.prompt_sha256 }}</code></p>{% endif %}
+  {% if item.result.get('request_sha256') %}<p>Rendered-request SHA-256 <code>{{ item.result.request_sha256 }}</code></p>{% endif %}
+  <details open>
+    <summary>Structured result and classification details</summary>
+    <pre>{{ item.result|tojson(indent=2) }}</pre>
+  </details>
+</section>
+<section class="card">
+  <h2>Provider attempts</h2>
+  {% for attempt in attempts %}
+  <details {% if loop.last %}open{% endif %}>
+    <summary>Attempt {{ attempt.number }} · {{ attempt.status }}</summary>
+    <h3>Rendered request</h3>
+    <pre>{{ attempt.request|tojson(indent=2) }}</pre>
+    <h3>Provider response</h3>
+    <pre>{{ attempt.response|tojson(indent=2) }}</pre>
+  </details>
+  {% else %}<p>No provider attempt has been made.</p>{% endfor %}
+</section>
+{% endblock %}

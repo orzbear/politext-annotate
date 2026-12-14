@@ -1,38 +1,33 @@
 # Next steps, gaps, and solution options
 
-The product direction is now defined in [PRODUCT_PLAN.md](PRODUCT_PLAN.md). Use [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md) as the authoritative execution order and phase gate. The items below remain the current gap inventory and should be scheduled through that checklist.
+The product direction is now defined in [PRODUCT_PLAN.md](PRODUCT_PLAN.md). Phase 1 deployment and test foundation work is complete for private development. Use [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md) as the authoritative execution order and phase gate; remaining gaps below are scheduled by its later phases.
 
-## Highest priority
+## Next implementation phase
 
-### 1. Live PostgreSQL and Docker acceptance
+Phases 2 Codebook Studio and 3 Prompt Studio are complete for their defined scopes. Phase 4 Experiment Lab is underway: managers can create experiment groups anchored to a development run and add runs only when the selection and ordered sample match. The next eligible item is comparing provider/model/codebook/prompt/context/generation settings in [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md). Experiment groups are not yet included in research ZIP exports. A synthetic municipal rapid-bus stance codebook remains available for software acceptance testing only. It is not research-validated; obtain an independently reviewed, rights-cleared codebook before making substantive research claims.
 
-Gap: local tests use SQLite and Compose syntax only.
+## Remaining high-priority gaps
 
-Recommended solution: add a CI job that builds the image, starts PostgreSQL/web/worker, runs `pta init`, creates a user, and executes a small HTTP smoke test against the live container. Keep SQLite for fast unit tests.
+### 1. Expand PostgreSQL and deployment coverage
 
-### 2. Browser-level testing
+The full workflow now passes against an isolated PostgreSQL 16 test database, and Docker startup has been smoke-tested. Expand PostgreSQL coverage to individual persistence services, simultaneous worker claims, migration upgrades, container restart, and backup/restore.
 
-Gap: HTTP integration tests validate routes but not browser JavaScript, form rendering, evidence selection, or navigation.
+### 2. Real-provider acceptance (opt-in)
 
-Recommended solution: add Playwright tests for login, task editing, prompt preview, evidence selection, job start/polling, and export downloads. Use a mocked provider service or worker fixture.
+Mocked OpenAI and Gemini contract fixtures cover success and common failures. Keep real-provider checks explicit, use synthetic text, document possible charges and provider retention, and never run them in ordinary CI.
 
-### 3. Real provider contract tests
+### 3. Research-team adjudication
 
-Gap: the current end-to-end test mocks the provider boundary.
+The product supports pairwise evaluation but not a dedicated disagreement queue or adjudication record.
 
-Recommended solution: add recorded/mock HTTP responses for OpenAI and Gemini covering valid structured output, malformed output, refusal, timeout, 429, 5xx, and provider schema mismatch. Keep real-provider smoke tests opt-in and never run them in ordinary CI.
+Add disagreement filters, adjudicator assignment, immutable adjudication revisions, and agreement reports while preserving every original label.
 
-### 4. Research-team adjudication
+### 4. Import/export portability
 
-Gap: the current product supports pairwise evaluation but not a dedicated disagreement queue or adjudication record.
+Task configuration can be downloaded, but complete project configuration import is not implemented.
 
-Recommended solution: add disagreement filters, an adjudicator assignment, an immutable adjudication revision, and explicit agreement reports. Preserve each original annotator label.
+Add a validated setup-only import that excludes corpus data, labels, sessions, and secrets, with a preview and conflict policy before writing.
 
-### 5. Import/export portability
-
-Gap: task configuration can be downloaded, but complete project configuration import is not yet implemented.
-
-Recommended solution: add a validated import endpoint for project/task setup, explicitly excluding corpus data, labels, sessions, and secrets. Require a preview and conflict policy before writing.
 
 ## Medium priority
 

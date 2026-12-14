@@ -14,7 +14,7 @@ The application uses FastAPI, Jinja/HTMX-style server-rendered pages, PostgreSQL
 
 ## Current product direction
 
-The project is focused on interactive, reproducible development and validation of LLM-based text measurements. See [PRODUCT_PLAN.md](PRODUCT_PLAN.md) for the product and research design. Use [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md) before starting work and record evidence at each phase gate. The immediate next phase is the baseline and release-safety review, followed by deployment and test foundation work.
+The project is focused on interactive, reproducible development and validation of LLM-based text measurements. See [PRODUCT_PLAN.md](PRODUCT_PLAN.md) for the product and research design. Use [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md) before starting work and record evidence at each phase gate. Phases 1–3 are complete for their defined private-development scope. Phase 4 is underway; its first item adds experiment groups that freeze a development selection and sample, with comparable annotation runs as ordered members.
 
 ## Implemented in the current MVP
 
@@ -24,8 +24,14 @@ The project is focused on interactive, reproducible development and validation o
 - CSV, JSONL, and TXT import with UTF-8 checks, duplicate-ID diagnostics, metadata mapping, text hashes, and immutable dataset versions.
 - Generic text records. No Hansard speaker-turn table or parliamentary field is required.
 - Declarative study drafts with single choice, multiple choice, Boolean, ordinal, short text, long text, and evidence fields.
-- Versioned study publication with configuration hashes.
-- Prompt editing and exact rendered-request previews.
+- Codebook guidance validation for definitions, inclusion and exclusion rules, examples, and study-level ambiguity decisions, in both the visual editor and server-side JSON/YAML path.
+- Measurement-level metadata inferred and validated from each field type, with backward-compatible defaults for older draft configurations.
+- Conditional visibility and requirements based on an earlier Boolean, single-choice, or ordinal field; inactive values are cleared and the conditions survive configuration export.
+- Draft-to-published and published-to-published codebook comparison. Published study configurations remain immutable and addressable by full SHA-256 hash.
+- AI runs freeze their study ID, full configuration, and SHA-256 hash; the job page links to the exact published version used.
+- AI codebook proposals are reviewed and applied to the editable draft only; publication remains a separate manual action.
+- Modular system/user prompt sections with explicit separators; legacy templates remain byte-for-byte identical when compiled. Prompt previews show compiled messages rendered for a development record. Researchers can prepare a saved-prompt test on up to 50 records from a development selection, inspect each target's text, metadata, examples, codebook, context, provider, model, generation settings, and exact request individually, then explicitly start it. The preview, drafting, and test preparation routes reject held-out record IDs/text hashes and duplicate texts before any provider submission. Researchers can compare two frozen prompt configurations only on the same selection, ordered record sample, and published codebook; comparisons show item-level outcomes and provenance and link to detailed request inspection. Each annotation job freezes a content-derived prompt version and per-record request hashes, which the worker verifies before submission and includes in item results. Per-record inspection distinguishes valid, invalid, refused, and explicit all-fields-null abstention outcomes. Separate document/retrieved context is not configured yet.
+- Experiment groups freeze a development selection ID and ordered record IDs, then allow managers to add annotation runs using that same sample. Grouped runs may vary codebook, prompt, provider, model, or generation configuration. The additive v2 migration creates experiment and run-membership tables; existing job snapshots remain unchanged. Experiment metadata is not yet included in research ZIP exports.
 - Development and held-out selections with seed-based deterministic ordering.
 - Leakage protection based on both record IDs and text hashes.
 - Human assignments, drafts, revisions, submitted annotations, autosave, and concurrent revision checks.
@@ -35,7 +41,8 @@ The project is focused on interactive, reproducible development and validation o
 - AI prediction review using the human annotation interface.
 - Categorical, ordinal, Boolean, multilabel, and evidence evaluation metrics.
 - CSV, JSONL, and ZIP research exports with provenance and SHA-256 manifests.
-- Twelve automated tests, including a browser-route integration workflow from login and CSV upload through task editing, prompting, annotation, AI worker processing, evaluation, and ZIP export.
+- Automated tests cover provider contracts, authorization boundaries, worker retries and recovery, export integrity, and the full research workflow. A Chromium test exercises login, import, study editing, prompt preview, annotation, mocked AI processing, two-prompt comparison and experiment grouping, evaluation, and ZIP download.
+- A synthetic municipal rapid-bus stance codebook and acceptance examples are available at `tests/fixtures/phase2_transport_stance.json`. This fixture supports Codebook Studio acceptance only; it is not independently validated for substantive research.
 
 ## Known gaps before public or production use
 
@@ -50,7 +57,7 @@ These are real follow-up tasks, not optional polish.
 
 ### Deployment
 
-- Docker Compose syntax was checked, but the Docker daemon was unavailable during development, so the image and PostgreSQL startup were not tested here.
+- Docker image build, PostgreSQL 16 startup and health, explicit schema initialization, and a local PostgreSQL end-to-end research workflow have been verified. Container restart recovery and migration upgrade paths remain untested.
 - Add a production deployment guide for a VPS or managed container host.
 - Add HTTPS/reverse-proxy configuration, secure cookie settings, firewall rules, secret rotation, persistent-volume permissions, and PostgreSQL backup/restore procedures.
 - Decide whether the worker needs a process supervisor, container health checks, and resource limits for large datasets.
@@ -58,16 +65,15 @@ These are real follow-up tasks, not optional polish.
 
 ### Testing and reliability
 
-- Add live PostgreSQL integration tests for every persistence service and Playwright browser tests for the complete workflow.
-- Add tests for project isolation, role permissions, CSRF rejection, session expiry, import size limits, and export path safety.
-- Add tests for worker leasing, concurrent claims, retries, pause/resume, ambiguous provider outcomes, and repeated execution.
-- Add provider contract tests with mocked OpenAI and Gemini responses, including refusals, malformed structured output, rate limits, timeouts, and provider schema incompatibilities.
-- Add deterministic export tests that unzip packages and verify every checksum; the current end-to-end test verifies ZIP creation/download but not every manifest checksum.
+- Expand PostgreSQL integration coverage from the current full workflow to every persistence service, and test concurrent claims against PostgreSQL's `SKIP LOCKED` behavior.
+- Extend authorization and worker tests to cover broader role-management cases, concurrent requests, and repeated execution under PostgreSQL.
+- Provider contract tests use mocked OpenAI and Gemini transports for valid and malformed output, refusals, rate limits, timeouts, server errors, and schema rejection. Real provider compatibility and billing remain opt-in acceptance work.
+- Export integrity tests verify the package member list, every manifest checksum, snapshot digest, study hash, and prediction provenance.
 - Strict mypy is not currently passing. The CI gate currently uses pytest, Ruff, and compilation; either complete the type annotations or explicitly document a relaxed typing policy.
 
 ### Product behavior
 
-- The schema editor is functional but basic. Improve field editing, choice reordering, conditional-rule editing, YAML import feedback, and validation messages.
+- YAML parsing errors still use the general error page; a field-specific YAML editor and clearer import feedback remain future interface work.
 - Add browser-side polling or streaming progress for jobs instead of requiring manual refresh.
 - Add pagination and filtering for large datasets, assignments, predictions, and audit events.
 - Add project-level import of an existing study configuration and safe export/import of a complete project configuration.
@@ -79,7 +85,7 @@ These are real follow-up tasks, not optional polish.
 
 ### AI-assisted codebook drafting
 
-- The current drafting flow creates a queued request and an editable proposal. It needs more tests and a clearer review/diff interface before researchers should rely on it.
+- The drafting flow is opt-in, uses selected development examples, and produces a proposal that can only update the project draft after human review; it does not publish automatically. A side-by-side proposal diff remains future interface work.
 - Ensure all drafting examples are selected from development data and never from held-out data.
 - Add provenance showing exactly which examples and prompt version produced each draft.
 - Never auto-publish an AI-generated codebook or prompt.
@@ -104,7 +110,7 @@ python -m compileall -q src
 docker compose --env-file .env.example -f compose.yaml config
 ```
 
-The 12-test suite, Ruff, and compilation pass. `docker compose config` renders successfully. The end-to-end test uses SQLite and a mocked provider. A live Docker build, PostgreSQL run, real-provider smoke test, and browser test still need to be performed before production use. See [ACCEPTANCE_TESTING.md](ACCEPTANCE_TESTING.md) and [NEXT_STEPS.md](NEXT_STEPS.md).
+The Phase 1 suite passes with SQLite and an isolated PostgreSQL 16 test database; the browser workflow uses Chromium, synthetic records, and a mocked provider. Ruff and compilation pass. A Docker image build and local PostgreSQL service smoke test also passed. The PostgreSQL workflow test is opt-in through `PTA_TEST_POSTGRES_URL` and refuses database names that do not end in `_test`; CI supplies its own disposable `pta_test` service. Real-provider behavior, deployment recovery, and production controls remain unverified. See [ACCEPTANCE_TESTING.md](ACCEPTANCE_TESTING.md) and [NEXT_STEPS.md](NEXT_STEPS.md).
 
 ## Reference to the parent Hansard repository
 

@@ -23,8 +23,11 @@ def test_import_preserves_metadata_and_rejects_bad_json_metadata() -> None:
 
 
 def test_schema_and_value_validation_rejects_prompt_and_evidence_errors() -> None:
+    legacy_prompt = dict(DEFAULT)
+    legacy_prompt.pop("prompt_sections")
+    legacy_prompt["user_prompt"] = "$question"
     with pytest.raises(ValueError, match="User prompt must include"):
-        validate_config({**DEFAULT, "user_prompt": "$question"})
+        validate_config(legacy_prompt)
     config = validate_config({**DEFAULT, "fields": [
         {"key": "present", "label": "Present", "type": "boolean", "required": True},
         {"key": "evidence", "label": "Evidence", "type": "evidence", "required": True,
