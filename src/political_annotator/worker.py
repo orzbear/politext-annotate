@@ -22,7 +22,8 @@ def tick(factory, generate_fn=generate) -> bool:
             assert job
             item.status = "pending" if job.kind == "export" else "ambiguous"
             item.result = {"error": "Worker stopped during request; inspect provider activity before explicit retry"}
-            session.execute(update(Attempt).where(Attempt.item_id == item.id, Attempt.status == "inflight").values(status="ambiguous"))
+            session.execute(update(Attempt).where(Attempt.item_id == item.id, Attempt.status == "inflight")
+                            .values(status="ambiguous", completed_at=now))
         item = session.scalar(select(Item).join(Job).where(Job.status.in_(["queued", "running"]), Item.status == "pending",
                               Item.available <= now).order_by(Item.created).with_for_update(skip_locked=True).limit(1))
         if item is None:
@@ -121,7 +122,7 @@ def tick(factory, generate_fn=generate) -> bool:
         item.status, item.result, item.available = status, result, time.time() + delay
         attempt = session.get(Attempt, attempt_id)
         assert attempt
-        attempt.status, attempt.response = status, result
+        attempt.status, attempt.response, attempt.completed_at = status, result, time.time()
         job = session.scalar(select(Job).where(Job.id == item.job_id).with_for_update())
         assert job
         session.flush()

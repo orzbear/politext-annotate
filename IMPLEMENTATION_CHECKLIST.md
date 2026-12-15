@@ -33,7 +33,7 @@ Known limitations:
 
 Do not record API keys, private source text, personal information, or sensitive provider responses.
 
-## Phase 0 — Baseline and release safety
+## Phase 0 â€” Baseline and release safety
 
 ### Entry criteria
 
@@ -62,7 +62,7 @@ Do not record API keys, private source text, personal information, or sensitive 
 - **Migration review:** `db.py:migrate()` creates schema version 1 and rejects other versions. It does not alter an existing version-1 schema. Numbered migration and existing-database upgrade tests are required before any schema change or external deployment. Work that leaves the schema unchanged may proceed.
 - **Export/privacy review:** Research ZIPs contain corpus text, metadata, labels, configuration, evaluations, and provenance. The package omits annotator names, but source text and metadata can still identify people or have redistribution restrictions. Review permissions and privacy before sharing exports externally. Local export development may proceed.
 
-## Phase 1 — Deployment and test foundation
+## Phase 1 â€” Deployment and test foundation
 
 ### Entry criteria
 
@@ -84,7 +84,7 @@ Do not record API keys, private source text, personal information, or sensitive 
 - [x] Failure behavior is deterministic and visible. Provider status classification, invalid structured output, backoff, ambiguous recovery, explicit retry acknowledgement, and item-level error inspection are tested.
 - [x] CI runs the foundation checks. `.github/workflows/ci.yml` provisions PostgreSQL 16, installs Chromium, runs the complete suite, Ruff, compilation, Compose validation, and image build; the matching tests and checks pass locally.
 
-## Phase 2 — Codebook Studio
+## Phase 2 â€” Codebook Studio
 
 ### Entry criteria
 
@@ -106,7 +106,7 @@ Do not record API keys, private source text, personal information, or sensitive 
 - [x] Published codebooks remain immutable and addressable by hash. Workflow tests revise and republish a draft, then confirm the first study config/hash are unchanged and the new version hash matches its config.
 - [x] Tests cover invalid definitions, missing choices, version conflicts, and export round trips. Automated coverage includes JSON/YAML validation, stale draft revisions, published comparisons, conditional metadata in the ZIP, checksum verification, run-level codebook hashes, and manual AI draft application.
 
-## Phase 3 — Prompt Studio
+## Phase 3 â€” Prompt Studio
 
 ### Entry criteria
 
@@ -127,7 +127,7 @@ Do not record API keys, private source text, personal information, or sensitive 
 - [x] Exact request and structured response remain inspectable after the run. Job pages expose the per-record rendered request and hashes; item pages expose status, structured values/errors, provider response, prompt version, and request hash. Browser workflow opens both the response inspector and a two-prompt comparison with changed mock outputs.
 - [x] Held-out data remains protected by automated checks. Direct-route integration tests reject held-out IDs and distinct IDs sharing held-out text hashes before creating drafting/test work; development sample selection removes duplicate texts. No provider is called during prepare routes, so rejection precedes any provider submission.
 
-## Phase 4 — Experiment Lab and evaluation
+## Phase 4 â€” Experiment Lab and evaluation
 
 ### Entry criteria
 
@@ -136,24 +136,25 @@ Do not record API keys, private source text, personal information, or sensitive 
 ### Work items
 
 - [x] Introduce an experiment object grouping comparable runs. A manager can create an experiment from a development run; the experiment freezes the selection ID and ordered record IDs and starts with that baseline run. Further annotation runs can be added only when they use the exact same development selection and record order. Different study hashes remain allowed so later comparisons can examine codebook variants. Migration v2 adds `experiments` and `experiment_runs` without rewriting existing rows, changing job snapshots, or changing exports.
-- [ ] Compare model, provider, codebook, prompt, context, and generation settings.
-- [ ] Add repeated-run and cross-model comparisons.
-- [ ] Expand reliability metrics for categorical, ordinal, Boolean, multilabel, evidence, and abstention outcomes.
-- [ ] Report counts, missingness, invalid outputs, coverage, cost, latency, and confidence intervals where supported.
-- [ ] Preserve the distinction between development experiments and final validation.
+- [x] Compare model, provider, codebook, prompt, context, and generation settings. Frozen comparison reports show changed configuration dimensions and per-record outcomes/request hashes. A shared reference metric is rejected when codebook hashes differ; labels are pinned by exact annotation revision IDs when definitions match.
+- [x] Add repeated-run and cross-model comparisons. Runs with unchanged settings are identified as repeats; provider/model changes are classified as cross-model/provider comparisons.
+- [x] Expand reliability metrics for categorical, ordinal, Boolean, multilabel, evidence, and abstention outcomes. Supported proportions include Wilson 95% intervals; structured evidence uses exact-span agreement; free-text correctness remains manual review.
+- [x] Report counts, missingness, invalid outputs, coverage, cost, latency, and confidence intervals where supported. Cost is an estimate from provider-reported usage and researcher-supplied prices; it is not an invoice.
+- [x] Preserve the distinction between development experiments and final validation. Experiments only accept development samples; held-out evaluation is separate, records first/reuse state, and requires a fresh selection after project/codebook/development-example tuning.
 
 ### Exit gate
 
-- [ ] Replay two prompt variants on the same development records with a controlled provider. Verify request hashes, changed predictions and failure counts. Live outputs may vary.
-- [ ] Reject incompatible label definitions or require fresh reference labels. Record the first held-out evaluation and flag later reuse. After tuning on those results, require a fresh holdout for independent validation.
-- [ ] Results compare on an identical sample and reference-label revision.
-- [ ] Reports make invalid and missing outcomes visible.
+- [x] Replay two prompt variants on the same development records with a controlled provider. Verify request hashes, changed predictions and failure counts. Live outputs may vary.
+- [x] Reject incompatible label definitions or require fresh reference labels. Record the first held-out evaluation and flag later reuse. After tuning on those results, require a fresh holdout for independent validation.
+- [x] Results compare on an identical sample and reference-label revision.
+- [x] Reports make invalid and missing outcomes visible.
+- [x] Phase 4 exit gate is complete. Evidence is recorded below; Phase 5 remains unstarted.
 
-## Phase 5 — Collaboration and error analysis
+## Phase 5 â€” Collaboration and error analysis
 
 ### Entry criteria
 
-- [ ] Phase 4 exit gate is complete.
+- [x] Phase 4 exit gate is complete; its criteria and evidence are checked and recorded above.
 
 ### Work items
 
@@ -171,7 +172,7 @@ Do not record API keys, private source text, personal information, or sensitive 
 - [ ] Original labels remain recoverable after adjudication.
 - [ ] Researchers can move from aggregate error to the underlying record and configuration.
 
-## Phase 6 — Retrieval and contextual text annotation
+## Phase 6 â€” Retrieval and contextual text annotation
 
 ### Entry criteria
 
@@ -195,7 +196,7 @@ Do not record API keys, private source text, personal information, or sensitive 
 - [ ] Retrieval cannot silently include held-out or duplicate examples.
 - [ ] Report paired changes in accuracy, coverage and cost, including negative or inconclusive results. Inspect retrieved passages from the error view.
 
-## Phase 7 — Production, reporting, and robustness
+## Phase 7 â€” Production, reporting, and robustness
 
 ### Entry criteria
 
@@ -256,4 +257,4 @@ Do not record API keys, private source text, personal information, or sensitive 
 | 2026-12-14 | Phase 3 response outcome inspection | Codex | OpenAI refusal content and Gemini safety/block reasons now classify as refused. Complete structured outputs with every codebook field explicitly null classify as abstained, while malformed/invalid output remains distinct. Item detail pages show outcome, structured result, request and provider responses, including prompt/request hashes. Focused provider/workflow/browser/worker tests: 24 passed, 1 optional PostgreSQL variant skipped; full suite: 56 passed, 1 skipped; Ruff and compileall passed. | `.venv/Scripts/python.exe -m pytest -q tests/test_provider_contracts.py tests/test_worker_recovery.py tests/test_workflow.py tests/test_browser.py -x`; `.venv/Scripts/python.exe -m pytest -q`; `.venv/Scripts/python.exe -m ruff check src tests`; `.venv/Scripts/python.exe -m compileall -q src tests`; `git diff --check`; `tests/test_provider_contracts.py`, `tests/test_worker_recovery.py`, `tests/test_browser.py`, `src/political_annotator/providers.py`, `worker.py`, `app.py`, and `templates/item.html` | Synthetic provider fixtures, SQLite, Chromium, and mocked provider only. PostgreSQL was skipped because no disposable test URL was configured. Abstention is defined as an otherwise complete structured response with every schema field explicitly null; more nuanced partial abstention remains unsupported. No schema migration; refusal text and raw response follow the existing stored provider-response policy. |
 | 2026-12-14 | Phase 3 leakage safeguards and comparison gate | Codex | Prompt previews, drafting examples, and prompt-test targets/examples now require project-scoped development records, reject held-out IDs and matching text hashes, and reject duplicate text in a submitted sample. Regression cases directly submit held-out-text duplicates and two distinct same-hash development records in one example list and prompt-test batch. Development and held-out selections deduplicate text hashes. Researchers can compare two prompt tests only when selection, exact record order, and published codebook hash match; the view shows prompt versions, frozen prompts, per-record structured outcomes and request hashes, with links to each run's full record inspection. Browser coverage compares two distinct prompts on the same sample with changed mock predictions. Phase 3 exit gate is satisfied for private development. | `.venv/Scripts/python.exe -m pytest -q tests/test_workflow.py -x` (1 passed, 1 skipped); `.venv/Scripts/python.exe -m pytest -q tests/test_workflow.py tests/test_browser.py -x` (2 passed, 1 skipped before the final duplicate-batch addition); final `.venv/Scripts/python.exe -m pytest -q` (56 passed, 1 optional PostgreSQL variant skipped); `.venv/Scripts/python.exe -m ruff check src tests`; `.venv/Scripts/python.exe -m compileall -q src tests`; `git diff --check`; `tests/test_workflow.py`, `tests/test_browser.py`, `src/political_annotator/services.py`, `app.py`, `templates/project.html`, and `templates/prompt_compare.html` | Synthetic records, SQLite, Chromium, and mocked provider only; PostgreSQL skipped because `PTA_TEST_POSTGRES_URL` is not configured. Rejection is verified before a prepared job exists; provider behavior is mocked and no live request is made. No schema migration or export format change. Retrieved/document context remains unconfigured; request hashes represent application-level input identity, not provider wire serialization. |
 | 2026-12-14 | Phase 4 experiment objects | Codex | Added an experiment entity and ordered run membership. Managers create an experiment from an annotation run on development data; the experiment freezes the selection ID and exact ordered record IDs. Additional runs must match that selection/sample, while study hashes may differ to support future codebook comparisons. Non-annotation, non-development, and mismatched-sample runs are rejected. Migration v2 adds the two tables and preserves existing project data; rerunning the migration is idempotent. Browser workflow creates an experiment and groups two prompt variants; service tests cover sample mismatch and legacy schema upgrade. | `.venv/Scripts/python.exe -m pytest -q tests/test_experiments.py tests/test_browser.py -x` (3 passed); `.venv/Scripts/python.exe -m pytest -q` (58 passed, 1 optional PostgreSQL workflow skipped); `.venv/Scripts/python.exe -m ruff check src tests`; `.venv/Scripts/python.exe -m compileall -q src tests`; local Markdown link scan (27 links resolved); `git diff --check`; `tests/test_experiments.py`, `tests/test_browser.py`, `src/political_annotator/db.py`, `services.py`, `app.py`, `templates/project.html` | SQLite migration-upgrade and service tests plus Chromium with synthetic records; no provider calls. PostgreSQL migration execution is not locally confirmed because the optional PostgreSQL workflow was skipped. Migration v2 is additive but old application versions reject schema versions newer than v1; deployment rollback needs a matching backup/restore plan. Experiment names/descriptions are project metadata and should not contain source text or personal data. Experiment grouping is not yet included in research ZIP exports; report/export integration remains future work. No existing job or annotation snapshot is modified. |
-
+| 2026-12-14 | Phase 4 comparison, reliability, and exit gate | Codex | Completed experiment comparison UI/reporting across provider, model, study/codebook hash, prompt, context, and generation settings; repeated runs and model variants are classified. Reports compare the exact frozen development sample, pin independent reference annotation revision IDs, withhold shared accuracy metrics for incompatible codebooks, and expose per-record request/prediction changes, outcome counts, invalid/missing rates, reported usage/cost estimates, attempt latency, and supported confidence intervals. Held-out evaluation flags first use/reuse and requires a fresh holdout after project, codebook, development-run, or development-example changes; previously evaluated text hashes are excluded from new holdout selections. Regression tests cover incompatible codebooks, frozen labels, invalid/missing outcomes, and holdout reuse. Phase 4 gate passes for local private development. | `.venv/Scripts/python.exe -m pytest -q tests/test_experiments.py tests/test_metrics.py tests/test_core.py` (10 passed); `.venv/Scripts/python.exe -m pytest -q tests/test_browser.py -x` (1 passed, Chromium with synthetic data and mocked provider); .venv/Scripts/python.exe -m pytest -q (61 passed, 1 optional PostgreSQL test skipped); .venv/Scripts/python.exe -m ruff check src tests (passed); .venv/Scripts/python.exe -m compileall -q src tests (passed); git diff --check (passed after removing trailing blank lines); focused experiments/metrics/core tests (10 passed); Chromium browser workflow (1 passed). Evidence: `tests/test_experiments.py`, `tests/test_metrics.py`, `tests/test_browser.py`, `src/political_annotator/metrics.py`, `services.py`, `db.py`, `worker.py`, `templates/experiment.html`, `app.py`. | PostgreSQL execution of migration v3 was not available in this run; SQLite upgrade path and migration idempotence are tested. No live provider requests or costs. Cost estimates depend on user-supplied pricing and reported token usage; latency is local attempt elapsed time. Experiment-group metadata is not added to research ZIP exports. Phase 5 has not started. |

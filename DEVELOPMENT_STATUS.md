@@ -8,13 +8,13 @@ This document is the starting point for the next developer or coding agent. Read
 
 The target workflow is:
 
-`import prepared text → define codebook/schema → select development and held-out records → human annotation → configure prompts and provider → run AI annotation → review/evaluate → export a reproducible package`
+`import prepared text â†’ define codebook/schema â†’ select development and held-out records â†’ human annotation â†’ configure prompts and provider â†’ run AI annotation â†’ review/evaluate â†’ export a reproducible package`
 
 The application uses FastAPI, Jinja/HTMX-style server-rendered pages, PostgreSQL, SQLAlchemy, and a separate worker process. SQLite is supported for small local tests only.
 
 ## Current product direction
 
-The project is focused on interactive, reproducible development and validation of LLM-based text measurements. See [PRODUCT_PLAN.md](PRODUCT_PLAN.md) for the product and research design. Use [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md) before starting work and record evidence at each phase gate. Phases 1–3 are complete for their defined private-development scope. Phase 4 is underway; its first item adds experiment groups that freeze a development selection and sample, with comparable annotation runs as ordered members.
+The project is focused on interactive, reproducible development and validation of LLM-based text measurements. See [PRODUCT_PLAN.md](PRODUCT_PLAN.md) for the product and research design. Use [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md) before starting work and record evidence at each phase gate. Phases 1–4 are complete for their defined private-development scope. Phase 4 adds experiment comparisons tied to frozen development samples and exact independent reference revisions, plus held-out reuse and fresh-sample safeguards. Phase 5 collaboration and adjudication work has not started.
 
 ## Implemented in the current MVP
 
@@ -31,7 +31,7 @@ The project is focused on interactive, reproducible development and validation o
 - AI runs freeze their study ID, full configuration, and SHA-256 hash; the job page links to the exact published version used.
 - AI codebook proposals are reviewed and applied to the editable draft only; publication remains a separate manual action.
 - Modular system/user prompt sections with explicit separators; legacy templates remain byte-for-byte identical when compiled. Prompt previews show compiled messages rendered for a development record. Researchers can prepare a saved-prompt test on up to 50 records from a development selection, inspect each target's text, metadata, examples, codebook, context, provider, model, generation settings, and exact request individually, then explicitly start it. The preview, drafting, and test preparation routes reject held-out record IDs/text hashes and duplicate texts before any provider submission. Researchers can compare two frozen prompt configurations only on the same selection, ordered record sample, and published codebook; comparisons show item-level outcomes and provenance and link to detailed request inspection. Each annotation job freezes a content-derived prompt version and per-record request hashes, which the worker verifies before submission and includes in item results. Per-record inspection distinguishes valid, invalid, refused, and explicit all-fields-null abstention outcomes. Separate document/retrieved context is not configured yet.
-- Experiment groups freeze a development selection ID and ordered record IDs, then allow managers to add annotation runs using that same sample. Grouped runs may vary codebook, prompt, provider, model, or generation configuration. The additive v2 migration creates experiment and run-membership tables; existing job snapshots remain unchanged. Experiment metadata is not yet included in research ZIP exports.
+- Experiment groups freeze a development selection ID and ordered record IDs, then allow managers to add annotation runs using that same sample. Grouped runs may vary codebook, prompt, provider, model, context, or generation configuration. Detail reports classify repeated and model/configuration variants, pin compatible independent reference revisions, withhold shared metrics for incompatible codebooks, and show per-record outcomes, request hashes, missing/invalid output, reported usage estimates, latency, and supported score intervals. Held-out evaluation flags first use and reuse; after tuning, it rejects the old sample and new selections exclude evaluated text hashes. Additive migrations v2 and v3 add experiment grouping and attempt completion timestamps. Experiment-group metadata is not yet included in research ZIP exports.
 - Development and held-out selections with seed-based deterministic ordering.
 - Leakage protection based on both record IDs and text hashes.
 - Human assignments, drafts, revisions, submitted annotations, autosave, and concurrent revision checks.
@@ -141,8 +141,7 @@ The parent application also contains Hansard-only concepts such as `speaker_turn
 
 1. Establish the local baseline and verify installation from a clean checkout.
 2. Run the complete Docker/PostgreSQL smoke test and fix all deployment issues.
-3. Add integration/browser tests for import → study → assignment → annotation → AI pilot → evaluation → export.
+3. Add integration/browser tests for import â†’ study â†’ assignment â†’ annotation â†’ AI pilot â†’ evaluation â†’ export.
 4. Harden worker/provider recovery and run small real-provider smoke tests.
 5. Improve the study editor and project configuration import/export.
 6. Complete deployment, privacy, backup, and security documentation before inviting external researchers.
-

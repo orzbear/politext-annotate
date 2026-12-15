@@ -67,6 +67,7 @@ from political_annotator.services import (
     assign,
     create_evaluation,
     create_experiment,
+    create_experiment_comparison,
     mark_examples,
     plan_prompt_test,
     plan_run,
@@ -359,6 +360,36 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         audit(session, "experiment_run_added", project_id, request.state.user.id,
               experiment_id=experiment.id, job_id=job.id, position=membership.position)
         return redirect(f"/p/{project_id}?tab=experiments")
+
+    @app.get("/p/{project_id}/experiments/{experiment_id}")
+    async def experiment_page(project_id: str, experiment_id: str, request: Request,
+                              session: Session = Depends(context)):
+        project = project_access(session, request, project_id, True)
+        experiment = scoped(session, Experiment, experiment_id, project_id)
+        runs = list(session.execute(select(ExperimentRun, Job).join(Job, Job.id == ExperimentRun.job_id)
+                                    .where(ExperimentRun.experiment_id == experiment.id)
+                                    .order_by(ExperimentRun.position)))
+        comparisons = [evaluation for evaluation in session.scalars(
+            select(Evaluation).where(Evaluation.project_id == project_id).order_by(Evaluation.created.desc())
+        ) if evaluation.manifest.get("experiment_id") == experiment.id]
+        members = list(session.execute(select(Member, User).join(User, User.id == Member.user_id)
+                                       .where(Member.project_id == project_id)))
+        owner = session.get(User, project.owner_id)
+        reference_users = [owner] + [user for _, user in members if user.id != project.owner_id]
+        return page(request, "experiment.html", project=project, experiment=experiment, runs=runs,
+                    comparisons=comparisons, reference_users=reference_users)
+
+    @app.post("/p/{project_id}/experiments/{experiment_id}/compare")
+    async def compare_experiment(project_id: str, experiment_id: str, request: Request,
+                                 session: Session = Depends(context)):
+        project_access(session, request, project_id, True)
+        experiment = scoped(session, Experiment, experiment_id, project_id)
+        form = await request.form()
+        reference_user_id = str(form.get("reference_user_id", "")) or None
+        comparison = create_experiment_comparison(session, project_id, experiment, reference_user_id)
+        audit(session, "experiment_compared", project_id, request.state.user.id,
+              experiment_id=experiment.id, evaluation_id=comparison.id)
+        return redirect(f"/p/{project_id}/experiments/{experiment.id}")
 
     @app.post("/p/{project_id}/members")
     async def add_member(project_id: str, request: Request, session: Session = Depends(context)):

@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from political_annotator.db import (
     Annotation,
     Assignment,
+    Attempt,
     Dataset,
     DatasetVersion,
     Evaluation,
@@ -26,7 +27,7 @@ from political_annotator.db import (
     audit,
     digest,
 )
-from political_annotator.metrics import evaluate
+from political_annotator.metrics import evaluate, ratio
 from political_annotator.providers import settings
 from political_annotator.study import MEASUREMENT_LEVELS, render, validate_config, validate_values
 
@@ -115,6 +116,13 @@ def select_records(session: Session, project: Project, version_id: str, purpose:
         if purpose == "heldout":
             excluded.update(session.scalars(select(ExampleUse.text_hash).where(ExampleUse.project_id == project.id)))
             excluded.update(project_record(session, project.id, rid).text_hash for rid in project.draft.get("example_ids", []))
+            evaluated_holdout_ids = {
+                rid
+                for evaluation in session.scalars(select(Evaluation).where(Evaluation.project_id == project.id))
+                if evaluation.report.get("heldout")
+                for rid in evaluation.manifest.get("record_ids", [])
+            }
+            excluded.update(session.scalars(select(Record.text_hash).where(Record.id.in_(evaluated_holdout_ids))))
     records = [r for r in records if r.text_hash not in excluded]
     if purpose in {"development", "heldout"}:
         unique_records, seen_hashes = [], set()
@@ -316,12 +324,248 @@ def add_experiment_run(session: Session, project_id: str, experiment: Experiment
     return membership
 
 
+def _experiment_profile(job: Job) -> dict[str, Any]:
+    study = job.config["study"]
+    context = {
+        "examples": [{"record_id": item.get("record_id"), "text_sha256": item.get("text_sha256")}
+                     for item in study.get("examples", []) if isinstance(item, dict)],
+        "metadata_keys": study.get("metadata_keys", []),
+        "document_context": study.get("document_context"),
+        "retrieved_context": study.get("retrieved_context"),
+        "context": study.get("context"),
+    }
+    provider = job.config["provider"]
+    return {
+        "provider": provider["provider"],
+        "model": provider["model"],
+        "study_id": job.config["study_id"],
+        "study_sha256": job.config["study_sha256"],
+        "prompt_version": job.config.get("prompt_version"),
+        "prompt_sha256": job.config.get("prompt_sha256"),
+        "context_sha256": digest(context),
+        "context_example_count": len(context["examples"]),
+        "generation": provider.get("generation", {}),
+    }
+
+
+def create_experiment_comparison(session: Session, project_id: str, experiment: Experiment,
+                                 reference_user_id: str | None = None) -> Evaluation:
+    if experiment.project_id != project_id:
+        raise ValueError("Experiment does not belong to this project")
+    members = list(session.execute(
+        select(ExperimentRun, Job).join(Job, Job.id == ExperimentRun.job_id)
+        .where(ExperimentRun.experiment_id == experiment.id)
+        .order_by(ExperimentRun.position)
+    ))
+    if len(members) < 2:
+        raise ValueError("Add at least two runs before comparing this experiment")
+    jobs = [job for _, job in members]
+    for job in jobs:
+        selection, record_ids = _development_run_sample(session, project_id, job)
+        if selection.id != experiment.selection_id or record_ids != experiment.record_ids:
+            raise ValueError("Experiment contains a run that no longer matches its frozen sample")
+    profiles = [_experiment_profile(job) for job in jobs]
+    same_definition = len({profile["study_sha256"] for profile in profiles}) == 1
+    if reference_user_id and not same_definition:
+        raise ValueError("These runs use different codebook definitions; compare outputs without shared metrics or collect fresh labels for each definition")
+
+    shared_references: dict[str, dict[str, Any]] = {}
+    reference_versions: dict[str, str] = {}
+    metric_config = None
+    if reference_user_id:
+        baseline = jobs[0]
+        study = session.get(Study, baseline.config["study_id"])
+        if not study or study.project_id != project_id or study.sha256 != baseline.config["study_sha256"]:
+            raise ValueError("The baseline run's published codebook is unavailable")
+        metric_config = study.config
+        assignments = session.scalars(select(Assignment).where(
+            Assignment.project_id == project_id,
+            Assignment.study_id == study.id,
+            Assignment.record_id.in_(experiment.record_ids),
+            Assignment.user_id == reference_user_id,
+            Assignment.prediction_id == "",
+            Assignment.status == "submitted",
+        ))
+        for assignment in assignments:
+            annotation = session.scalar(select(Annotation).where(
+                Annotation.assignment_id == assignment.id,
+                Annotation.revision == assignment.revision,
+            ))
+            if annotation:
+                shared_references[assignment.record_id] = annotation.values
+                reference_versions[assignment.record_id] = annotation.id
+        if not shared_references:
+            raise ValueError("No submitted independent reference labels exist for the experiment sample and selected annotator")
+
+    run_reports = []
+    item_maps: list[dict[str, Item]] = []
+    profiles_baseline = profiles[0]
+    dimensions = ("provider", "model", "study_sha256", "prompt_sha256", "context_sha256", "generation")
+    for run_index, (job, profile) in enumerate(zip(jobs, profiles, strict=True)):
+        items = {item.record_id: item for item in session.scalars(select(Item).where(Item.job_id == job.id))}
+        item_maps.append(items)
+        predictions = {
+            record_id: {"status": item.status, "values": item.result.get("values")}
+            for record_id, item in items.items()
+        }
+        summary = evaluate(metric_config, shared_references, predictions, experiment.record_ids) if metric_config else None
+        status_counts = {status: sum(
+            1 for record_id in experiment.record_ids
+            if (item := items.get(record_id)) and item.status == status
+        ) for status in ("success", "invalid", "abstained", "refused", "api_failure", "ambiguous", "failed", "pending", "inflight")}
+        status_counts["missing"] = len(experiment.record_ids) - len(items)
+
+        attempts = list(session.scalars(select(Attempt).join(Item, Item.id == Attempt.item_id)
+                                        .where(Item.job_id == job.id).order_by(Attempt.created)))
+        input_tokens = output_tokens = 0
+        input_observations = output_observations = 0
+        latency_values = []
+        for attempt in attempts:
+            usage = attempt.response.get("usage") or {}
+            if type(usage.get("input")) is int:
+                input_tokens += usage["input"]
+                input_observations += 1
+            if type(usage.get("output")) is int:
+                output_tokens += usage["output"]
+                output_observations += 1
+            if attempt.completed_at is not None:
+                latency_values.append(max(0.0, attempt.completed_at - attempt.created))
+        pricing = job.config["provider"].get("pricing")
+        usage_cost = None
+        if pricing and input_observations and output_observations:
+            usage_cost = (input_tokens * pricing["input_per_million"]
+                          + output_tokens * pricing["output_per_million"]) / 1_000_000
+        if run_index == 0:
+            comparison_type = "baseline"
+        else:
+            changed = {dimension for dimension in dimensions if profile[dimension] != profiles_baseline[dimension]}
+            if not changed:
+                comparison_type = "repeated_run"
+            elif changed <= {"provider", "model"}:
+                comparison_type = "cross_model"
+            else:
+                comparison_type = "configuration_variant"
+        run_reports.append({
+            "job_id": job.id,
+            "status": job.status,
+            "configuration": profile,
+            "changed_dimensions_from_baseline": [dimension for dimension in dimensions
+                                                  if profile[dimension] != profiles_baseline[dimension]],
+            "comparison_type": comparison_type,
+            "counts": status_counts,
+            "prediction_coverage": ratio(status_counts["success"], len(experiment.record_ids)),
+            "invalid_output_rate": ratio(status_counts["invalid"], len(experiment.record_ids)),
+            "abstention_rate": ratio(status_counts["abstained"], len(experiment.record_ids)),
+            "refusal_rate": ratio(status_counts["refused"], len(experiment.record_ids)),
+            "failure_rate": ratio(sum(status_counts[status] for status in ("api_failure", "ambiguous", "failed")),
+                                  len(experiment.record_ids)),
+            "missing_output_rate": ratio(sum(status_counts[status] for status in ("missing", "pending", "inflight")),
+                                          len(experiment.record_ids)),
+            "metrics": summary,
+            "input_tokens_reported": input_tokens if input_observations else None,
+            "output_tokens_reported": output_tokens if output_observations else None,
+            "cost_estimate_usd_from_reported_usage": usage_cost,
+            "cost_estimate_note": "Estimated from provider-reported usage and researcher-supplied prices; not an invoice." if usage_cost is not None else "Unavailable: usage or price data is incomplete.",
+            "completed_attempt_count": len(latency_values),
+            "mean_attempt_latency_seconds": sum(latency_values) / len(latency_values) if latency_values else None,
+            "total_attempt_latency_seconds": sum(latency_values) if latency_values else None,
+        })
+
+    baseline_items = item_maps[0]
+    run_differences = []
+    for job, items in zip(jobs[1:], item_maps[1:], strict=True):
+        changed_predictions = status_changes = changed_request_hashes = 0
+        per_record = []
+        for record_id in experiment.record_ids:
+            baseline_item, item = baseline_items.get(record_id), items.get(record_id)
+            baseline_status = baseline_item.status if baseline_item else "missing"
+            status = item.status if item else "missing"
+            baseline_values = baseline_item.result.get("values") if baseline_item else None
+            values = item.result.get("values") if item else None
+            if baseline_status != status:
+                status_changes += 1
+            if baseline_status != status or baseline_values != values:
+                changed_predictions += 1
+            baseline_hash = jobs[0].config.get("request_sha256_by_record", {}).get(record_id)
+            request_hash = job.config.get("request_sha256_by_record", {}).get(record_id)
+            if baseline_hash != request_hash:
+                changed_request_hashes += 1
+            per_record.append({"record_id": record_id, "baseline_status": baseline_status,
+                               "status": status, "baseline_values": baseline_values,
+                               "values": values, "baseline_request_sha256": baseline_hash,
+                               "request_sha256": request_hash})
+        run_differences.append({"baseline_job_id": jobs[0].id, "job_id": job.id,
+                               "changed_prediction_count": changed_predictions,
+                               "status_change_count": status_changes,
+                               "changed_request_hash_count": changed_request_hashes,
+                               "per_record": per_record})
+
+    study = session.get(Study, jobs[0].config["study_id"])
+    manifest = {
+        "kind": "experiment_comparison",
+        "experiment_id": experiment.id,
+        "study_id": jobs[0].config["study_id"],
+        "study_sha256": jobs[0].config["study_sha256"],
+        "selection_id": experiment.selection_id,
+        "record_ids": list(experiment.record_ids),
+        "job_ids": [job.id for job in jobs],
+        "reference_versions": reference_versions,
+        "reference_record_ids": list(reference_versions),
+        "reference_study_sha256": study.sha256 if study and shared_references else None,
+    }
+    report = {
+        "requested_count": len(experiment.record_ids),
+        "reference_count": len(shared_references),
+        "missing_reference_count": len(experiment.record_ids) - len(shared_references),
+        "label_metrics_comparable": same_definition and bool(shared_references),
+        "label_metrics_note": ("Codebook hashes differ; one set of labels cannot score every run. Collect reference labels under each definition."
+                               if not same_definition else "Select a reference annotator to calculate label metrics."
+                               if not shared_references else None),
+        "runs": run_reports,
+        "differences_from_baseline": run_differences,
+        "reference_revision_policy": "All run metrics use the exact same frozen annotation revision IDs listed in the manifest.",
+    }
+    evaluation = Evaluation(project_id=project_id, manifest=manifest, report=report)
+    session.add(evaluation)
+    return evaluation
+
+
+def _first_heldout_evaluation(session: Session, project_id: str, selection: Selection) -> Evaluation | None:
+    evaluations = [evaluation for evaluation in session.scalars(
+        select(Evaluation).where(Evaluation.project_id == project_id)
+    ) if evaluation.report.get("heldout") and evaluation.manifest.get("selection_id") == selection.id]
+    return min(evaluations, key=lambda evaluation: evaluation.created) if evaluations else None
+
+
+def _require_fresh_holdout_after_tuning(session: Session, project_id: str, first: Evaluation) -> None:
+    project = session.get(Project, project_id)
+    if project and project.revision > first.manifest.get("project_revision", 0):
+        raise ValueError("This held-out sample was evaluated before project changes; use a fresh held-out selection for independent validation")
+    if session.scalar(select(Study.id).where(Study.project_id == project_id, Study.created > first.created).limit(1)):
+        raise ValueError("A codebook was published after this held-out evaluation; use a fresh held-out selection")
+    development_selections = {
+        selection.id for selection in session.scalars(select(Selection).where(
+            Selection.project_id == project_id, Selection.purpose == "development"
+        ))
+    }
+    for job in session.scalars(select(Job).where(Job.project_id == project_id, Job.kind == "annotation")):
+        if job.created > first.created and job.config.get("selection_id") in development_selections:
+            raise ValueError("Development runs occurred after this held-out evaluation; use a fresh held-out selection")
+    if session.scalar(select(ExampleUse.id).where(
+        ExampleUse.project_id == project_id, ExampleUse.created > first.created
+    ).limit(1)):
+        raise ValueError("Development examples were used after this held-out evaluation; use a fresh held-out selection")
+
+
 def create_evaluation(session: Session, project_id: str, study: Study, selection: Selection,
                       reference_user_id: str, job: Job | None = None, comparison_user_id: str | None = None) -> Evaluation:
     if study.project_id != project_id or selection.project_id != project_id:
         raise ValueError("Study and selection must belong to project")
     if job and (job.project_id != project_id or job.config.get("study_sha256") != study.sha256 or job.kind != "annotation"):
         raise ValueError("Run uses an incompatible study version")
+    first_heldout = _first_heldout_evaluation(session, project_id, selection) if selection.purpose == "heldout" else None
+    if first_heldout:
+        _require_fresh_holdout_after_tuning(session, project_id, first_heldout)
     if comparison_user_id == reference_user_id:
         raise ValueError("Agreement requires two different annotators")
     references, reference_ids, predictions, comparator_ids = {}, {}, {}, {}
@@ -345,12 +589,19 @@ def create_evaluation(session: Session, project_id: str, study: Study, selection
     if overlap and selection.purpose == "heldout":
         raise ValueError("Held-out evaluation overlaps development examples")
     report = evaluate(study.config, references, predictions)
+    heldout = selection.purpose == "heldout"
     report.update({"selection_count": len(selection.record_ids), "missing_reference_count": len(selection.record_ids) - len(references),
-                   "development_overlap_text_count": len(overlap), "heldout": selection.purpose == "heldout"})
+                   "development_overlap_text_count": len(overlap), "heldout": heldout,
+                   "heldout_first_evaluation": heldout and first_heldout is None,
+                   "heldout_reused": bool(first_heldout),
+                   "heldout_first_evaluation_id": first_heldout.id if first_heldout else None})
+    project = session.get(Project, project_id)
     manifest = {"study_id": study.id, "study_sha256": study.sha256, "selection_id": selection.id,
                 "record_ids": selection.record_ids, "reference_versions": reference_ids,
                 "comparison_versions": comparator_ids, "job_id": job.id if job else None,
-                "kind": "model_evaluation" if job else "annotator_agreement"}
+                "kind": "model_evaluation" if job else "annotator_agreement",
+                "heldout": heldout, "project_revision": project.revision if project else None,
+                "heldout_first_evaluation_id": first_heldout.id if first_heldout else None}
     evaluation = Evaluation(project_id=project_id, manifest=manifest, report=report)
     session.add(evaluation)
     return evaluation

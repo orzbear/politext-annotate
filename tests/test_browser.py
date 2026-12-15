@@ -264,6 +264,14 @@ def test_browser_research_workflow(tmp_path, monkeypatch) -> None:
             experiment_run_form.locator("select[name=job_id]").select_option(value=second_prompt_test_id)
             experiment_run_form.get_by_role("button", name="Add run").click()
             page.get_by_text(second_prompt_test_id[:8], exact=True).wait_for()
+            experiment_link = page.get_by_role("link", name="Prompt iteration")
+            experiment_link.click()
+            page.get_by_role("heading", name="Prompt iteration").wait_for()
+            page.get_by_role("button", name="Create frozen comparison report").click()
+            page.get_by_text("0 shared references", exact=False).wait_for()
+            page.locator("details").evaluate_all("nodes => nodes.forEach(node => node.open = true)")
+            page.get_by_text("Changed from baseline: prompt_sha256").wait_for()
+            page.get_by_text("changed predictions", exact=False).first.wait_for()
 
             page.goto(f"http://127.0.0.1:{port}/p/{project_id}?tab=annotate")
             assignment_links = page.locator("a[href*='/assignments/']")
@@ -305,7 +313,7 @@ def test_browser_research_workflow(tmp_path, monkeypatch) -> None:
             evaluation_form.locator("select[name=reference_user_id]").select_option(label="browser-owner")
             evaluation_form.locator("select[name=job_id]").select_option(value=job_id)
             page.get_by_role("button", name="Freeze evaluation report").click()
-            page.get_by_text("valid pairs").wait_for()
+            page.get_by_text("valid pairs").first.wait_for()
             with factory() as session:
                 assert session.scalar(select(Evaluation).where(Evaluation.project_id == project_id))
 

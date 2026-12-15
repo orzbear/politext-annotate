@@ -210,6 +210,7 @@ class Attempt(Row):
     request: Mapped[dict[str, Any]] = mapped_column(JSON)
     response: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     status: Mapped[str] = mapped_column(String(30), default="inflight")
+    completed_at: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class Evaluation(Row):
@@ -247,9 +248,9 @@ def migrate(engine) -> None:
         Migration.__table__.create(connection, checkfirst=True)
         with Session(bind=connection) as session:
             versions = {version for (version,) in session.query(Migration.version).all()}
-            if any(version > 2 for version in versions):
+            if any(version > 3 for version in versions):
                 raise ValueError("Database schema is newer than this application")
-            if any(version not in {1, 2} for version in versions):
+            if any(version not in {1, 2, 3} for version in versions):
                 raise ValueError("Database schema has an unsupported migration history")
             if not versions:
                 Base.metadata.create_all(connection)
@@ -262,6 +263,13 @@ def migrate(engine) -> None:
                 Experiment.__table__.create(connection, checkfirst=True)
                 ExperimentRun.__table__.create(connection, checkfirst=True)
                 session.add(Migration(version=2))
+                session.flush()
+                versions.add(2)
+            if 3 not in versions:
+                attempt_columns = {column["name"] for column in connection.dialect.get_columns(connection, "attempts")}
+                if "completed_at" not in attempt_columns:
+                    connection.exec_driver_sql("ALTER TABLE attempts ADD COLUMN completed_at FLOAT")
+                session.add(Migration(version=3))
                 session.flush()
 
 

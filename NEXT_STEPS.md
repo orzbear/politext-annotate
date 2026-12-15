@@ -4,7 +4,7 @@ The product direction is now defined in [PRODUCT_PLAN.md](PRODUCT_PLAN.md). Phas
 
 ## Next implementation phase
 
-Phases 2 Codebook Studio and 3 Prompt Studio are complete for their defined scopes. Phase 4 Experiment Lab is underway: managers can create experiment groups anchored to a development run and add runs only when the selection and ordered sample match. The next eligible item is comparing provider/model/codebook/prompt/context/generation settings in [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md). Experiment groups are not yet included in research ZIP exports. A synthetic municipal rapid-bus stance codebook remains available for software acceptance testing only. It is not research-validated; obtain an independently reviewed, rights-cleared codebook before making substantive research claims.
+Phases 2 Codebook Studio, 3 Prompt Studio, and 4 Experiment Lab are complete for their defined private-development scopes. Phase 5 Collaboration and error analysis is next; its entry condition is satisfied. See the verified criteria and evidence in [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md). Experiment-group metadata is not included in research ZIP exports. A synthetic municipal rapid-bus stance codebook remains available for software acceptance testing only. It is not research-validated; obtain an independently reviewed, rights-cleared codebook before making substantive research claims.
 
 ## Remaining high-priority gaps
 
@@ -40,4 +40,4 @@ Add a validated setup-only import that excludes corpus data, labels, sessions, a
 
 ## Design principle
 
-The manuscript informs the workflow discipline—explicit codebooks, held-out data, human validation, measurement of AI error, and provenance—not the substantive labels. Domain-specific projects should be expressed through task configuration or external analysis, not hard-coded into the application.
+The manuscript informs the workflow disciplineâ€”explicit codebooks, held-out data, human validation, measurement of AI error, and provenanceâ€”not the substantive labels. Domain-specific projects should be expressed through task configuration or external analysis, not hard-coded into the application.
