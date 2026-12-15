@@ -21,6 +21,8 @@ from sqlalchemy.orm import Session
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from political_annotator.db import (
+    Adjudication,
+    AdjudicationRevision,
     Annotation,
     Assignment,
     Attempt,
@@ -64,7 +66,10 @@ from political_annotator.security import (
 )
 from political_annotator.services import (
     add_experiment_run,
+    adjudication_queue,
+    adjudicator_candidates,
     assign,
+    assign_adjudication,
     create_evaluation,
     create_experiment,
     create_experiment_comparison,
@@ -75,6 +80,7 @@ from political_annotator.services import (
     project_record,
     publish,
     rendered_request_hash,
+    save_adjudication,
     save_annotation,
     save_draft,
     select_records,
@@ -744,6 +750,70 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         session.flush()
         audit(session, "evaluation_created", project_id, request.state.user.id, evaluation_id=result.id)
         return redirect(f"/p/{project_id}?tab=evaluation")
+
+    @app.get("/p/{project_id}/adjudication")
+    async def adjudication_page(project_id: str, request: Request, evaluation_id: str | None = None,
+                                field: str | None = None, session: Session = Depends(context)):
+        project = project_access(session, request, project_id, True)
+        queue = adjudication_queue(session, project_id, evaluation_id, field)
+        for row in queue["rows"]:
+            row["adjudicator_candidates"] = adjudicator_candidates(
+                session, project_id, {row["reference_user_id"], row["comparison_user_id"]}
+            )
+        return page(request, "adjudication.html", project=project, **queue)
+
+    @app.post("/p/{project_id}/adjudication/assign")
+    async def assign_adjudicator(project_id: str, request: Request, session: Session = Depends(context)):
+        project_access(session, request, project_id, True)
+        form = await request.form()
+        evaluation_id = str(form.get("evaluation_id", ""))
+        assign_adjudication(session, project_id, evaluation_id, str(form.get("record_id", "")),
+                            str(form.get("adjudicator_id", "")), request.state.user.id)
+        session.flush()
+        return redirect(f"/p/{project_id}/adjudication?evaluation_id={evaluation_id}")
+
+    @app.get("/p/{project_id}/adjudications/{adjudication_id}")
+    async def adjudication_workspace(project_id: str, adjudication_id: str, request: Request,
+                                     session: Session = Depends(context)):
+        project = project_access(session, request, project_id)
+        adjudication = scoped(session, Adjudication, adjudication_id, project_id)
+        can_edit = adjudication.assigned_user_id == request.state.user.id
+        if not can_edit and not request.state.manager:
+            raise HTTPException(403, "This adjudication is assigned to another team member")
+        evaluation = scoped(session, Evaluation, adjudication.evaluation_id, project_id)
+        study = session.get(Study, evaluation.manifest.get("study_id"))
+        record = project_record(session, project_id, adjudication.record_id)
+        reference = session.get(Annotation, adjudication.reference_annotation_id)
+        comparison = session.get(Annotation, adjudication.comparison_annotation_id)
+        if not study or not reference or not comparison:
+            raise HTTPException(404, "Frozen source labels or codebook are unavailable")
+        history = list(session.scalars(select(AdjudicationRevision).where(
+            AdjudicationRevision.adjudication_id == adjudication.id
+        ).order_by(AdjudicationRevision.revision.desc())))
+        current = history[0] if history else None
+        return page(request, "adjudication_workspace.html", project=project,
+                    adjudication=adjudication, evaluation=evaluation, study=study, record=record,
+                    reference=reference, comparison=comparison, history=history, current=current,
+                    can_edit=can_edit and adjudication.status != "submitted")
+
+    @app.post("/p/{project_id}/adjudications/{adjudication_id}")
+    async def save_adjudication_workspace(project_id: str, adjudication_id: str, request: Request,
+                                          session: Session = Depends(context)):
+        project_access(session, request, project_id)
+        adjudication = scoped(session, Adjudication, adjudication_id, project_id)
+        form = await request.form()
+        evaluation = scoped(session, Evaluation, adjudication.evaluation_id, project_id)
+        study = session.get(Study, evaluation.manifest.get("study_id"))
+        if not study or study.project_id != project_id:
+            raise HTTPException(404, "Adjudication codebook is unavailable")
+        save_adjudication(
+            session, project_id, adjudication, request.state.user.id,
+            form_values(form, study.config),
+            str(form.get("rationale", "")), int(str(form.get("revision", "0"))),
+            str(form.get("action", "")) == "submit",
+        )
+        session.flush()
+        return redirect(f"/p/{project_id}/adjudications/{adjudication.id}")
 
     @app.post("/p/{project_id}/references")
     async def references(project_id: str, request: Request, session: Session = Depends(context)):

@@ -1,0 +1,59 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import token %}
+{% block content %}
+<p><a href="/p/{{ project.id }}?tab=evaluation">Back to evaluation reports</a></p>
+<p class="eyebrow">Phase 5 · Human agreement</p>
+<h1>Disagreement queue</h1>
+<p>This read-only queue is derived from frozen two-annotator evaluation reports. It shows only records where both submitted labels are available and differ. Original annotations and their revisions are not changed here.</p>
+{% if evaluations %}
+<form method="get" action="/p/{{ project.id }}/adjudication" class="card">
+  <label>Frozen agreement report
+    <select name="evaluation_id" required>
+      {% for evaluation in evaluations %}<option value="{{ evaluation.id }}" {% if selected and selected.id == evaluation.id %}selected{% endif %}>{{ evaluation.id[:8] }} · {{ evaluation.created }}</option>{% endfor %}
+    </select>
+  </label>
+  <label>Disagreeing field
+    <select name="field"><option value="">All fields</option>
+      {% for item in fields %}<option value="{{ item.key }}" {% if field_key == item.key %}selected{% endif %}>{{ item.label }} ({{ item.key }})</option>{% endfor %}
+    </select>
+  </label>
+  <button>Filter disagreements</button>
+</form>
+{% if selected %}<p>{{ rows|length }} records match this filter in report <code>{{ selected.id }}</code>.</p>{% endif %}
+{% for row in rows %}
+<section class="card">
+  <h2>{{ row.external_id }}</h2>
+  <p>Record <code>{{ row.record_id }}</code></p>
+  {% for disagreement in row.disagreements %}
+  <div class="item-row"><strong>{{ disagreement.label }} ({{ disagreement.key }})</strong>
+    <span>Annotator 1: {{ disagreement.reference_value|tojson }}</span>
+    <span>Annotator 2: {{ disagreement.comparison_value|tojson }}</span>
+  </div>
+  {% endfor %}
+  {% if row.adjudication_id %}
+  <p>Assigned to {{ row.adjudicator_username }} · {{ row.adjudication_status }} · revision {{ row.adjudication_revision }}</p>
+  <p><a href="/p/{{ project.id }}/adjudications/{{ row.adjudication_id }}">Open adjudication</a></p>
+  {% elif row.adjudicator_candidates %}
+  <form method="post" action="/p/{{ project.id }}/adjudication/assign">
+    {{ token(csrf) }}<input type="hidden" name="evaluation_id" value="{{ selected.id }}">
+    <input type="hidden" name="record_id" value="{{ row.record_id }}">
+    <label>Assign a third team member
+      <select name="adjudicator_id" required>
+        {% for candidate in row.adjudicator_candidates %}<option value="{{ candidate.id }}">{{ candidate.username }}</option>{% endfor %}
+      </select>
+    </label>
+    <button>Assign adjudicator</button>
+  </form>
+  {% else %}<p>No eligible third team member is available for this disagreement.</p>{% endif %}
+  <details><summary>Frozen annotation revisions</summary>
+    <p>Reference <code>{{ row.reference_annotation_id }}</code></p>
+    <p>Second annotator <code>{{ row.comparison_annotation_id }}</code></p>
+  </details>
+</section>
+{% else %}
+<p>No disagreements match the selected frozen report and field.</p>
+{% endfor %}
+{% else %}
+<section class="card"><h2>No eligible evaluations</h2><p>Create a frozen evaluation between two independent annotators first. AI-to-human evaluation reports do not enter this human disagreement queue.</p></section>
+{% endif %}
+{% endblock %}

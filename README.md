@@ -50,7 +50,7 @@ Assign records to independent annotators. Autosaved drafts, submitted revisions,
 
 AI runs begin as previews. The preview freezes study, selection, prompt, output schema, provider, model, generation settings, and an approximate cost when pricing is supplied. Every record has durable attempts and validation status. Network outcomes that may have reached a provider are marked ambiguous and require explicit inspection before retrying.
 
-Evaluation supports categorical, ordinal, Boolean, multilabel, and evidence metrics. Missing, invalid, and failed outputs remain separate from valid pairs. Reports pin the study hash, selection IDs, reference annotation revisions, and AI job. Exports require an explicit label source (human, raw AI, or reviewed AI) and include CSV, JSONL, configuration, evaluations, provenance, and SHA-256 checksums.
+Evaluation supports categorical, ordinal, Boolean, multilabel, and evidence metrics. Missing, invalid, and failed outputs remain separate from valid pairs. Reports pin the study hash, selection IDs, reference annotation revisions, and AI job. Frozen two-annotator reports can be opened in a manager-only disagreement queue and filtered by field; managers can assign each disagreement to a third team member, who can save immutable draft revisions and submit a final decision with rationale. Submitted decisions are locked, and the original labels remain unchanged. Exports require an explicit label source (human, raw AI, or reviewed AI) and include CSV, JSONL, configuration, evaluations, provenance, and SHA-256 checksums.
 
 ## Development
 

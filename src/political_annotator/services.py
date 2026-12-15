@@ -9,6 +9,8 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from political_annotator.db import (
+    Adjudication,
+    AdjudicationRevision,
     Annotation,
     Assignment,
     Attempt,
@@ -20,10 +22,12 @@ from political_annotator.db import (
     ExperimentRun,
     Item,
     Job,
+    Member,
     Project,
     Record,
     Selection,
     Study,
+    User,
     audit,
     digest,
 )
@@ -605,6 +609,194 @@ def create_evaluation(session: Session, project_id: str, study: Study, selection
     evaluation = Evaluation(project_id=project_id, manifest=manifest, report=report)
     session.add(evaluation)
     return evaluation
+
+
+def adjudication_queue(session: Session, project_id: str, evaluation_id: str | None = None,
+                       field_key: str | None = None) -> dict[str, Any]:
+    """Build a read-only disagreement queue from frozen human-human evaluations."""
+    evaluations = [evaluation for evaluation in session.scalars(
+        select(Evaluation).where(Evaluation.project_id == project_id).order_by(Evaluation.created.desc())
+    ) if evaluation.manifest.get("kind") == "annotator_agreement"
+        and evaluation.manifest.get("reference_versions")
+        and evaluation.manifest.get("comparison_versions")]
+    selected = None
+    if evaluation_id:
+        selected = next((item for item in evaluations if item.id == evaluation_id), None)
+        if not selected:
+            raise ValueError("Choose a frozen two-annotator evaluation from this project")
+    elif evaluations:
+        selected = evaluations[0]
+
+    if not selected:
+        return {"evaluations": evaluations, "selected": None, "fields": [], "field_key": "", "rows": []}
+
+    manifest = selected.manifest
+    study = session.get(Study, manifest.get("study_id"))
+    if not study or study.project_id != project_id or study.sha256 != manifest.get("study_sha256"):
+        raise ValueError("The evaluation's frozen codebook is unavailable")
+    fields = [{"key": field["key"], "label": field["label"], "type": field["type"]}
+              for field in study.config["fields"]]
+    field_by_key = {field["key"]: field for field in study.config["fields"]}
+    if field_key and field_key not in field_by_key:
+        raise ValueError("Choose a field in the frozen codebook")
+
+    rows = []
+    reference_ids = manifest["reference_versions"]
+    comparison_ids = manifest["comparison_versions"]
+    for record_id in manifest.get("record_ids", []):
+        reference_id, comparison_id = reference_ids.get(record_id), comparison_ids.get(record_id)
+        if not reference_id or not comparison_id:
+            continue
+        reference = session.get(Annotation, reference_id)
+        comparison = session.get(Annotation, comparison_id)
+        if not reference or not comparison or reference.status != "submitted" or comparison.status != "submitted":
+            continue
+        reference_assignment = session.get(Assignment, reference.assignment_id)
+        comparison_assignment = session.get(Assignment, comparison.assignment_id)
+        if (not reference_assignment or not comparison_assignment
+                or reference_assignment.project_id != project_id or comparison_assignment.project_id != project_id
+                or reference_assignment.study_id != study.id or comparison_assignment.study_id != study.id
+                or reference_assignment.record_id != record_id or comparison_assignment.record_id != record_id
+                or reference_assignment.prediction_id or comparison_assignment.prediction_id
+                or reference_assignment.user_id == comparison_assignment.user_id):
+            continue
+
+        disagreements = []
+        for field in fields:
+            key = field["key"]
+            if field_key and key != field_key:
+                continue
+            left, right = reference.values.get(key), comparison.values.get(key)
+            differs = set(left or []) != set(right or []) if field["type"] == "multiple_choice" else left != right
+            if differs:
+                disagreements.append({"key": key, "label": field["label"], "type": field["type"],
+                                     "reference_value": left, "comparison_value": right})
+        if disagreements:
+            record = project_record(session, project_id, record_id)
+            existing_assignment = session.scalar(select(Adjudication).where(
+                Adjudication.evaluation_id == selected.id, Adjudication.record_id == record_id
+            ))
+            assigned_user = session.get(User, existing_assignment.assigned_user_id) if existing_assignment else None
+            rows.append({"record_id": record.id, "external_id": record.external_id,
+                         "reference_annotation_id": reference.id,
+                         "comparison_annotation_id": comparison.id,
+                         "reference_user_id": reference_assignment.user_id,
+                         "comparison_user_id": comparison_assignment.user_id,
+                         "adjudication_id": existing_assignment.id if existing_assignment else None,
+                         "adjudication_status": existing_assignment.status if existing_assignment else None,
+                         "adjudication_revision": existing_assignment.revision if existing_assignment else 0,
+                         "adjudicator_username": assigned_user.username if assigned_user else None,
+                         "disagreements": disagreements})
+
+    return {"evaluations": evaluations, "selected": selected, "fields": fields,
+            "field_key": field_key or "", "rows": rows}
+
+
+def adjudicator_candidates(session: Session, project_id: str,
+                           excluded_user_ids: set[str] | None = None) -> list[dict[str, str]]:
+    project = session.get(Project, project_id)
+    if not project:
+        return []
+    excluded = excluded_user_ids or set()
+    users = [session.get(User, project.owner_id)]
+    users.extend(session.scalars(
+        select(User).join(Member, Member.user_id == User.id).where(
+            Member.project_id == project_id, Member.role.in_(("annotator", "manager")), User.active.is_(True)
+        ).order_by(User.username)
+    ))
+    candidates = {user.id: user for user in users if user and user.active and user.id not in excluded}
+    return [{"id": user.id, "username": user.username} for user in candidates.values()]
+
+
+def assign_adjudication(session: Session, project_id: str, evaluation_id: str, record_id: str,
+                        adjudicator_id: str, actor_id: str) -> Adjudication:
+    if not evaluation_id:
+        raise ValueError("Choose a frozen two-annotator evaluation")
+    queue = adjudication_queue(session, project_id, evaluation_id)
+    row = next((item for item in queue["rows"] if item["record_id"] == record_id), None)
+    if not row or not queue["selected"]:
+        raise ValueError("Only a disagreement in a frozen two-annotator report can be assigned")
+    candidates = adjudicator_candidates(
+        session, project_id, {row["reference_user_id"], row["comparison_user_id"]}
+    )
+    if adjudicator_id not in {candidate["id"] for candidate in candidates}:
+        raise ValueError("Choose a project member who did not provide either source label")
+    existing = session.scalar(select(Adjudication).where(
+        Adjudication.evaluation_id == evaluation_id, Adjudication.record_id == record_id
+    ))
+    if existing:
+        if existing.assigned_user_id == adjudicator_id:
+            return existing
+        if existing.revision:
+            raise ValueError("An adjudication with saved revisions cannot be reassigned")
+        existing.assigned_user_id = adjudicator_id
+        existing.assigned_by_id = actor_id
+        existing.status = "assigned"
+        adjudication = existing
+        action = "adjudication_reassigned"
+    else:
+        adjudication = Adjudication(
+            project_id=project_id, evaluation_id=evaluation_id, record_id=record_id,
+            reference_annotation_id=row["reference_annotation_id"],
+            comparison_annotation_id=row["comparison_annotation_id"],
+            assigned_user_id=adjudicator_id, assigned_by_id=actor_id,
+            revision=0, status="assigned",
+        )
+        session.add(adjudication)
+        action = "adjudication_assigned"
+    session.flush()
+    audit(session, action, project_id, actor_id, adjudication_id=adjudication.id,
+          evaluation_id=evaluation_id, record_id=record_id, adjudicator_id=adjudicator_id)
+    return adjudication
+
+
+def save_adjudication(session: Session, project_id: str, adjudication: Adjudication,
+                      actor_id: str, values: dict[str, Any], rationale: str,
+                      expected_revision: int, submitted: bool) -> AdjudicationRevision:
+    if adjudication.project_id != project_id or adjudication.assigned_user_id != actor_id:
+        raise ValueError("This adjudication is not assigned to you")
+    if adjudication.status == "submitted":
+        raise ValueError("A submitted adjudication is final and cannot be changed")
+    if adjudication.revision != expected_revision:
+        raise ValueError("Adjudication changed in another window; reload before saving")
+    evaluation = session.get(Evaluation, adjudication.evaluation_id)
+    study = session.get(Study, evaluation.manifest.get("study_id")) if evaluation else None
+    if (not evaluation or evaluation.project_id != project_id or not study
+            or study.project_id != project_id or study.sha256 != evaluation.manifest.get("study_sha256")):
+        raise ValueError("The adjudication's frozen evaluation or codebook is unavailable")
+    record = project_record(session, project_id, adjudication.record_id)
+    source_ids = evaluation.manifest.get("reference_versions", {}), evaluation.manifest.get("comparison_versions", {})
+    if (source_ids[0].get(record.id) != adjudication.reference_annotation_id
+            or source_ids[1].get(record.id) != adjudication.comparison_annotation_id):
+        raise ValueError("The adjudication no longer matches its frozen source labels")
+    rationale = rationale.strip()
+    if len(rationale) > 5000:
+        raise ValueError("Adjudication rationale must be 5000 characters or fewer")
+    if submitted and not rationale:
+        raise ValueError("Provide a rationale before submitting an adjudication")
+    normalized, errors = validate_values(study.config, values, record.text, submitting=submitted)
+    if errors:
+        raise ValueError("; ".join(f"{key}: {message}" for key, message in errors.items()))
+    next_revision = expected_revision + 1
+    status = "submitted" if submitted else "draft"
+    result = session.execute(update(Adjudication).where(
+        Adjudication.id == adjudication.id,
+        Adjudication.revision == expected_revision,
+        Adjudication.status != "submitted",
+    ).values(revision=next_revision, status=status))
+    if result.rowcount != 1:
+        raise ValueError("Adjudication changed in another window; reload before saving")
+    revision = AdjudicationRevision(
+        adjudication_id=adjudication.id, revision=next_revision, values=normalized,
+        rationale=rationale, status=status, created_by_id=actor_id,
+        sha256=digest({"values": normalized, "rationale": rationale, "status": status}),
+    )
+    session.add(revision)
+    session.flush()
+    audit(session, "adjudication_" + status, project_id, actor_id,
+          adjudication_id=adjudication.id, adjudication_revision_id=revision.id,
+          revision=next_revision, sha256=revision.sha256)
+    return revision
 
 
 def drafting_request(config: dict[str, Any], examples: list[dict[str, Any]]) -> dict[str, Any]:

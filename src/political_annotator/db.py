@@ -220,6 +220,34 @@ class Evaluation(Row):
     report: Mapped[dict[str, Any]] = mapped_column(JSON)
 
 
+class Adjudication(Row):
+    """Current assignment state for resolving one frozen human disagreement."""
+    __tablename__ = "adjudications"
+    __table_args__ = (UniqueConstraint("evaluation_id", "record_id"),)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    evaluation_id: Mapped[str] = mapped_column(ForeignKey("evaluations.id"), index=True)
+    record_id: Mapped[str] = mapped_column(ForeignKey("records.id"), index=True)
+    reference_annotation_id: Mapped[str] = mapped_column(ForeignKey("annotation_versions.id"))
+    comparison_annotation_id: Mapped[str] = mapped_column(ForeignKey("annotation_versions.id"))
+    assigned_user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    assigned_by_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    revision: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(30), default="assigned")
+
+
+class AdjudicationRevision(Row):
+    """Append-only record of each adjudicator draft or submitted decision."""
+    __tablename__ = "adjudication_revisions"
+    __table_args__ = (UniqueConstraint("adjudication_id", "revision"),)
+    adjudication_id: Mapped[str] = mapped_column(ForeignKey("adjudications.id"), index=True)
+    revision: Mapped[int] = mapped_column(Integer)
+    values: Mapped[dict[str, Any]] = mapped_column(JSON)
+    rationale: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(30))
+    created_by_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    sha256: Mapped[str] = mapped_column(String(64))
+
+
 class Audit(Row):
     __tablename__ = "audit_events"
     project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id"))
@@ -248,9 +276,9 @@ def migrate(engine) -> None:
         Migration.__table__.create(connection, checkfirst=True)
         with Session(bind=connection) as session:
             versions = {version for (version,) in session.query(Migration.version).all()}
-            if any(version > 3 for version in versions):
+            if any(version > 4 for version in versions):
                 raise ValueError("Database schema is newer than this application")
-            if any(version not in {1, 2, 3} for version in versions):
+            if any(version not in {1, 2, 3, 4} for version in versions):
                 raise ValueError("Database schema has an unsupported migration history")
             if not versions:
                 Base.metadata.create_all(connection)
@@ -270,6 +298,12 @@ def migrate(engine) -> None:
                 if "completed_at" not in attempt_columns:
                     connection.exec_driver_sql("ALTER TABLE attempts ADD COLUMN completed_at FLOAT")
                 session.add(Migration(version=3))
+                session.flush()
+                versions.add(3)
+            if 4 not in versions:
+                Adjudication.__table__.create(connection, checkfirst=True)
+                AdjudicationRevision.__table__.create(connection, checkfirst=True)
+                session.add(Migration(version=4))
                 session.flush()
 
 

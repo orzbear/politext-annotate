@@ -69,8 +69,17 @@ def test_project_isolation_and_annotator_manager_boundary(secured_app) -> None:
         response = annotator.get(f"/p/{private_project}?tab=study", follow_redirects=False)
         assert response.status_code == 303
         assert response.headers["location"].endswith("?tab=annotate")
+        assert annotator.get(f"/p/{private_project}/adjudication").status_code == 403
+        assert annotator.post(
+            f"/p/{private_project}/adjudication/assign",
+            data={"csrf": "annotator-csrf", "evaluation_id": "untrusted", "record_id": "untrusted",
+                  "adjudicator_id": "untrusted"},
+            follow_redirects=False,
+        ).status_code == 403
         denied = annotator.post(f"/p/{private_project}/assign", data={"csrf": "annotator-csrf"}, follow_redirects=False)
         assert denied.status_code == 403
+    with authenticated_client(app, secured_app, "owner") as owner:
+        assert owner.get(f"/p/{private_project}/adjudication").status_code == 200
 
 
 def test_authenticated_mutation_requires_valid_csrf(secured_app) -> None:

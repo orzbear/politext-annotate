@@ -11,20 +11,28 @@ from sqlalchemy import select
 
 from political_annotator.app import create_app
 from political_annotator.db import (
+    Adjudication,
+    AdjudicationRevision,
+    Annotation,
+    Assignment,
     Dataset,
     DatasetVersion,
     Evaluation,
     Item,
     Job,
+    Member,
     Project,
     Record,
+    Selection,
     Study,
     User,
     database,
+    digest,
     migrate,
 )
 from political_annotator.presets import starter_config
 from political_annotator.security import hash_password
+from political_annotator.services import create_evaluation
 from political_annotator.worker import tick
 
 
@@ -280,6 +288,83 @@ def test_browser_research_workflow(tmp_path, monkeypatch) -> None:
             page.locator('select[name="field_label"]').select_option("category_b")
             page.get_by_role("button", name="Submit annotation").click()
             page.get_by_role("status").filter(has_text="submitted").wait_for()
+            owner_assignment_id = page.url.rsplit("/", 1)[-1]
+            with factory.begin() as session:
+                owner_assignment = session.get(Assignment, owner_assignment_id)
+                owner = session.get(User, user_id)
+                project = session.get(Project, project_id)
+                assert owner_assignment and owner and project
+                second_annotator = User(username="browser-second-annotator",
+                                        password=hash_password("browser-second-password", 12))
+                adjudicator_user = User(username="browser-adjudicator",
+                                        password=hash_password("browser-adjudicator-password", 12))
+                session.add_all([second_annotator, adjudicator_user])
+                session.flush()
+                session.add_all([
+                    Member(project_id=project_id, user_id=second_annotator.id, role="annotator"),
+                    Member(project_id=project_id, user_id=adjudicator_user.id, role="annotator"),
+                ])
+                second_assignment = Assignment(project_id=project_id, study_id=owner_assignment.study_id,
+                                               record_id=owner_assignment.record_id, user_id=second_annotator.id,
+                                               revision=1, status="submitted")
+                session.add(second_assignment)
+                session.flush()
+                second_values = {"label": "category_a"}
+                session.add(Annotation(assignment_id=second_assignment.id, revision=1, values=second_values,
+                                       status="submitted", sha256=digest(second_values)))
+                study = session.get(Study, owner_assignment.study_id)
+                selection = session.scalar(select(Selection).where(
+                    Selection.project_id == project_id, Selection.purpose == "annotation"))
+                assert study and selection
+                agreement = create_evaluation(session, project_id, study, selection, owner.id,
+                                              comparison_user_id=second_annotator.id)
+                session.flush()
+                agreement_id = agreement.id
+            page.goto(f"http://127.0.0.1:{port}/p/{project_id}/adjudication?evaluation_id={agreement_id}")
+            page.get_by_role("heading", name="Disagreement queue").wait_for()
+            page.get_by_text("category_b", exact=False).wait_for()
+            page.get_by_text("category_a", exact=False).wait_for()
+            assignment_form = page.locator(f"form[action='/p/{project_id}/adjudication/assign']")
+            assignment_form.locator("select[name=adjudicator_id]").select_option(label="browser-adjudicator")
+            assignment_form.get_by_role("button", name="Assign adjudicator").click()
+            page.get_by_text("Assigned to browser-adjudicator", exact=False).wait_for()
+            adjudication_href = page.get_by_role("link", name="Open adjudication").get_attribute("href")
+            assert adjudication_href
+            unassigned_page = browser.new_page()
+            unassigned_page.goto(f"http://127.0.0.1:{port}/login")
+            unassigned_page.get_by_label("Username").fill("browser-second-annotator")
+            unassigned_page.get_by_label("Password").fill("browser-second-password")
+            unassigned_page.get_by_role("button", name="Sign in").click()
+            denied_page = unassigned_page.goto(f"http://127.0.0.1:{port}{adjudication_href}")
+            assert denied_page and denied_page.status == 403
+            unassigned_page.close()
+            adjudicator_page = browser.new_page()
+            adjudicator_page.goto(f"http://127.0.0.1:{port}/login")
+            adjudicator_page.get_by_label("Username").fill("browser-adjudicator")
+            adjudicator_page.get_by_label("Password").fill("browser-adjudicator-password")
+            adjudicator_page.get_by_role("button", name="Sign in").click()
+            adjudicator_page.goto(f"http://127.0.0.1:{port}{adjudication_href}")
+            adjudicator_page.get_by_role("heading", level=1).wait_for()
+            adjudicator_page.get_by_text("First submitted label", exact=False).wait_for()
+            decision_form = adjudicator_page.locator("form#annotation-form")
+            decision_form.locator('select[name="field_label"]').select_option("category_a")
+            decision_form.locator('textarea[name="rationale"]').fill("The synthetic source text supports category A.")
+            decision_form.get_by_role("button", name="Save draft").click()
+            adjudicator_page.get_by_text("revision 1", exact=False).first.wait_for()
+            final_form = adjudicator_page.locator("form#annotation-form")
+            final_form.locator('textarea[name="rationale"]').fill("The text explicitly supports category A.")
+            final_form.get_by_role("button", name="Submit final adjudication").click()
+            adjudicator_page.get_by_text("revision 2", exact=False).first.wait_for()
+            with factory() as session:
+                saved_adjudication = session.scalar(select(Adjudication).where(
+                    Adjudication.evaluation_id == agreement_id))
+                assert saved_adjudication and saved_adjudication.status == "submitted"
+                assert len(list(session.scalars(select(AdjudicationRevision).where(
+                    AdjudicationRevision.adjudication_id == saved_adjudication.id)))) == 2
+            adjudicator_page.close()
+            page.get_by_label("Disagreeing field").select_option("label")
+            page.get_by_role("button", name="Filter disagreements").click()
+            page.get_by_text("1 records match this filter", exact=False).wait_for()
 
             page.goto(f"http://127.0.0.1:{port}/p/{project_id}?tab=runs")
             selection_options = page.locator("select[name=selection_id] option").all_text_contents()

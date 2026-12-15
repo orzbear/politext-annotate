@@ -1,0 +1,56 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import token %}
+{% block content %}
+<p><a href="/p/{{ project.id }}/adjudication?evaluation_id={{ evaluation.id }}">Back to disagreement queue</a></p>
+<p class="eyebrow">Adjudication · {{ adjudication.status }} · revision {{ adjudication.revision }}</p>
+<h1>{{ record.external_id }}</h1>
+<div class="workspace">
+  <article class="card">
+    <h2>Source text</h2><div id="record-text" class="text">{{ record.text }}</div>
+    <details><summary>Metadata</summary><pre>{{ record.metadata_json|tojson(indent=2) }}</pre></details>
+  </article>
+  <section class="card">
+    <h2>Frozen independent labels</h2>
+    {% for field in study.config.fields %}
+    <section class="item-row"><strong>{{ field.label }}</strong>
+      <p>First submitted label: {{ reference.values.get(field.key)|tojson }}</p>
+      <p>Second submitted label: {{ comparison.values.get(field.key)|tojson }}</p>
+      <details><summary>Codebook guidance</summary>
+        <p>{{ field.get('help', '') }}</p>
+        {% for choice in field.get('choices', []) %}<p><strong>{{ choice.label }}</strong>: {{ choice.get('definition', '') }}<br>Include: {{ choice.get('include', '') }}<br>Exclude: {{ choice.get('exclude', '') }}</p>{% endfor %}
+      </details>
+    </section>
+    {% endfor %}
+  </section>
+  <section class="card">
+    <h2>Adjudicator decision</h2>
+    {% if can_edit %}
+    <form method="post" id="annotation-form">{{ token(csrf) }}
+      <input type="hidden" name="revision" value="{{ adjudication.revision }}">
+      {% for field in study.config.fields %}
+      {% set value = current.values.get(field.key) if current else none %}
+      <fieldset data-field="{{ field.key }}" data-visible='{{ field.get("visible_when")|tojson }}'>
+        <legend>{{ field.label }}{% if field.required %} *{% endif %}</legend>
+        <p>{{ field.get('help', '') }}</p>
+        {% if field.type in ['single_choice','ordinal'] %}
+        <select name="field_{{ field.key }}"><option value="">Unanswered / inapplicable</option>{% for choice in field.choices %}<option value="{{ choice.code }}" {% if value == choice.code %}selected{% endif %}>{{ choice.label }}</option>{% endfor %}</select>
+        {% elif field.type == 'multiple_choice' %}
+        {% for choice in field.choices %}<label class="inline"><input type="checkbox" name="field_{{ field.key }}" value="{{ choice.code }}" {% if choice.code in (value or []) %}checked{% endif %}>{{ choice.label }}</label>{% endfor %}
+        {% elif field.type == 'boolean' %}
+        <select name="field_{{ field.key }}"><option value="">Unanswered / inapplicable</option><option value="true" {% if value is sameas true %}selected{% endif %}>Yes</option><option value="false" {% if value is sameas false %}selected{% endif %}>No</option></select>
+        {% elif field.type == 'evidence' %}
+        <textarea name="field_{{ field.key }}" data-evidence="{{ field.key }}" rows="3">{{ value|tojson if value is not none else '' }}</textarea><button type="button" class="secondary" data-add-evidence="{{ field.key }}">Add selected text</button><button type="button" class="quiet" data-clear-evidence="{{ field.key }}">Clear evidence</button>
+        {% else %}<textarea name="field_{{ field.key }}" rows="{{ 2 if field.type == 'short_text' else 5 }}">{{ value or '' }}</textarea>{% endif %}
+      </fieldset>
+      {% endfor %}
+      <label>Rationale (required to submit)<textarea name="rationale" maxlength="5000" rows="4">{{ current.rationale if current else '' }}</textarea></label>
+      <button name="action" value="submit">Submit final adjudication</button>
+      <button class="secondary" name="action" value="draft">Save draft</button>
+    </form>
+    {% else %}<p>This decision is read-only. Only the assigned adjudicator can edit it, and a submitted decision is final.</p>{% endif %}
+  </section>
+</div>
+<details class="card"><summary>Adjudication revision history</summary>
+  {% for revision in history %}<h3>Revision {{ revision.revision }} · {{ revision.status }}</h3><pre>{{ revision.values|tojson(indent=2) }}</pre><p>{{ revision.rationale }}</p><small>SHA-256 {{ revision.sha256 }}</small>{% else %}<p>No decision revisions have been saved.</p>{% endfor %}
+</details>
+{% endblock %}

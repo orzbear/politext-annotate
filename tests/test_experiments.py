@@ -58,10 +58,10 @@ def test_schema_v1_upgrades_to_experiments_without_changing_existing_rows(tmp_pa
     migrate(engine)
     migrate(engine)
 
-    assert {"experiments", "experiment_runs"} <= set(inspect(engine).get_table_names())
+    assert {"experiments", "experiment_runs", "adjudications", "adjudication_revisions"} <= set(inspect(engine).get_table_names())
     assert "completed_at" in {column["name"] for column in inspect(engine).get_columns("attempts")}
     with factory() as session:
-        assert set(session.scalars(select(Migration.version))) == {1, 2, 3}
+        assert set(session.scalars(select(Migration.version))) == {1, 2, 3, 4}
         project = session.get(Project, project_id)
         assert project and project.name == "Legacy project"
 
