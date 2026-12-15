@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 from copy import deepcopy
+from itertools import combinations
 from typing import Any
 
 from sqlalchemy import func, select, update
@@ -611,6 +612,126 @@ def create_evaluation(session: Session, project_id: str, study: Study, selection
     return evaluation
 
 
+def create_team_agreement(session: Session, project_id: str, study: Study,
+                          selection: Selection) -> Evaluation:
+    """Freeze pairwise agreement across every human annotator in a selection."""
+    if study.project_id != project_id or selection.project_id != project_id:
+        raise ValueError("Study and selection must belong to this project")
+    annotations_by_user: dict[str, dict[str, Annotation]] = {}
+    users: dict[str, User] = {}
+    assignments = session.scalars(select(Assignment).where(
+        Assignment.project_id == project_id,
+        Assignment.study_id == study.id,
+        Assignment.record_id.in_(selection.record_ids),
+        Assignment.prediction_id == "",
+        Assignment.status == "submitted",
+    ).order_by(Assignment.user_id, Assignment.record_id))
+    for assignment in assignments:
+        annotation = session.scalar(select(Annotation).where(
+            Annotation.assignment_id == assignment.id,
+            Annotation.revision == assignment.revision,
+            Annotation.status == "submitted",
+        ))
+        user = session.get(User, assignment.user_id)
+        if annotation and user:
+            annotations_by_user.setdefault(user.id, {})[assignment.record_id] = annotation
+            users[user.id] = user
+    ordered_users = sorted(users, key=lambda user_id: (users[user_id].username.casefold(), user_id))
+    if len(ordered_users) < 3:
+        raise ValueError("Team agreement requires submitted human labels from at least three annotators")
+
+    annotators = [{"id": user_id, "username": users[user_id].username,
+                   "label_count": len(annotations_by_user[user_id])} for user_id in ordered_users]
+    pair_reports = []
+    pair_metric_values: dict[str, dict[str, list[float]]] = {
+        field["key"]: {"score": [], "accuracy": [], "kappa": [], "weighted_kappa": []}
+        for field in study.config["fields"]
+    }
+    pair_labels = {}
+    for first_id, second_id in combinations(ordered_users, 2):
+        first = annotations_by_user[first_id]
+        second = annotations_by_user[second_id]
+        overlap_ids = [record_id for record_id in selection.record_ids
+                       if record_id in first and record_id in second]
+        references = {record_id: first[record_id].values for record_id in overlap_ids}
+        predictions = {record_id: {"status": "success", "values": second[record_id].values}
+                       for record_id in overlap_ids}
+        pair_report = evaluate(study.config, references, predictions, overlap_ids)
+        pair_fields = {}
+        for field in study.config["fields"]:
+            key, kind = field["key"], field["type"]
+            metrics = pair_report["fields"][key]
+            score_key = ("weighted_kappa" if kind == "ordinal" else "accuracy"
+                         if kind in {"single_choice", "boolean"} else "exact_match"
+                         if kind == "multiple_choice" else "exact_span_agreement"
+                         if kind == "evidence" else None)
+            score = metrics.get(score_key) if score_key else None
+            pair_fields[key] = {"n": metrics.get("n", 0), "score_name": score_key or "manual_review",
+                                "score": score,
+                                "accuracy": metrics.get("accuracy"), "kappa": metrics.get("kappa"),
+                                "weighted_kappa": metrics.get("weighted_kappa"),
+                                "exact_match": metrics.get("exact_match"),
+                                "exact_span_agreement": metrics.get("exact_span_agreement")}
+            if score is not None:
+                pair_metric_values[key]["score"].append(score)
+            for metric_name in ("accuracy", "kappa", "weighted_kappa"):
+                value = metrics.get(metric_name)
+                if value is not None:
+                    pair_metric_values[key][metric_name].append(value)
+        pair_reports.append({"first_annotator_id": first_id, "first_annotator": users[first_id].username,
+                             "second_annotator_id": second_id, "second_annotator": users[second_id].username,
+                             "overlap_count": len(overlap_ids), "fields": pair_fields})
+        pair_labels[f"{first_id}:{second_id}"] = {
+            record_id: {"first": first[record_id].id, "second": second[record_id].id}
+            for record_id in overlap_ids
+        }
+
+    field_summaries = {}
+    for field in study.config["fields"]:
+        key, kind = field["key"], field["type"]
+        values = pair_metric_values[key]
+        field_summaries[key] = {
+            "label": field["label"], "type": kind,
+            "score_name": ("weighted_kappa" if kind == "ordinal" else "accuracy"
+                           if kind in {"single_choice", "boolean"} else "exact_match"
+                           if kind == "multiple_choice" else "exact_span_agreement"
+                           if kind == "evidence" else "manual_review"),
+            "mean_pairwise_score": sum(values["score"]) / len(values["score"]) if values["score"] else None,
+            "defined_pair_count": len(values["score"]),
+            "mean_pairwise_accuracy": sum(values["accuracy"]) / len(values["accuracy"]) if values["accuracy"] else None,
+            "mean_pairwise_kappa": sum(values["kappa"]) / len(values["kappa"]) if values["kappa"] else None,
+            "mean_pairwise_weighted_kappa": sum(values["weighted_kappa"]) / len(values["weighted_kappa"]) if values["weighted_kappa"] else None,
+        }
+
+    manifest = {"kind": "team_agreement", "study_id": study.id, "study_sha256": study.sha256,
+                "selection_id": selection.id, "record_ids": list(selection.record_ids),
+                "annotators": annotators, "pair_annotation_versions": pair_labels,
+                "heldout": selection.purpose == "heldout"}
+    report = {"requested_count": len(selection.record_ids), "annotator_count": len(annotators),
+              "pair_count": len(pair_reports), "pairwise_compared_record_count": sum(
+                  pair["overlap_count"] for pair in pair_reports),
+              "fields": field_summaries, "pairs": pair_reports,
+              "comparison_policy": "Every pair uses the intersection of records with submitted human labels; pair scores are unweighted means over defined pairs."}
+    evaluation = Evaluation(project_id=project_id, manifest=manifest, report=report)
+    session.add(evaluation)
+    return evaluation
+
+
+def team_agreement_report(session: Session, project_id: str, evaluation_id: str) -> dict[str, Any]:
+    evaluation = session.scalar(select(Evaluation).where(
+        Evaluation.id == evaluation_id, Evaluation.project_id == project_id
+    ))
+    if not evaluation or evaluation.manifest.get("kind") != "team_agreement":
+        raise ValueError("Choose a frozen team agreement report from this project")
+    study = session.get(Study, evaluation.manifest.get("study_id"))
+    selection = session.get(Selection, evaluation.manifest.get("selection_id"))
+    if (not study or study.project_id != project_id or study.sha256 != evaluation.manifest.get("study_sha256")
+            or not selection or selection.project_id != project_id
+            or selection.record_ids != evaluation.manifest.get("record_ids")):
+        raise ValueError("The frozen team agreement codebook or sample is unavailable")
+    return {"evaluation": evaluation, "study": study, "selection": selection}
+
+
 def adjudication_queue(session: Session, project_id: str, evaluation_id: str | None = None,
                        field_key: str | None = None) -> dict[str, Any]:
     """Build a read-only disagreement queue from frozen human-human evaluations."""
@@ -690,6 +811,165 @@ def adjudication_queue(session: Session, project_id: str, evaluation_id: str | N
 
     return {"evaluations": evaluations, "selected": selected, "fields": fields,
             "field_key": field_key or "", "rows": rows}
+
+
+def evaluation_metric_slice(session: Session, project_id: str, evaluation_id: str,
+                            field_key: str | None = None, reference: str | None = None,
+                            predicted: str | None = None) -> dict[str, Any]:
+    """Inspect a categorical cell using only versions pinned by an evaluation."""
+    evaluation = session.scalar(select(Evaluation).where(
+        Evaluation.id == evaluation_id, Evaluation.project_id == project_id
+    ))
+    if not evaluation:
+        raise ValueError("Choose an evaluation report from this project")
+    manifest = evaluation.manifest
+    if manifest.get("job_id"):
+        job = session.get(Job, manifest["job_id"])
+        if (not job or job.project_id != project_id or job.kind != "annotation"
+                or job.config.get("study_sha256") != manifest.get("study_sha256")):
+            raise ValueError("The evaluation's frozen prediction run is unavailable")
+    study = session.get(Study, manifest.get("study_id"))
+    if not study or study.project_id != project_id or study.sha256 != manifest.get("study_sha256"):
+        raise ValueError("The evaluation's frozen codebook is unavailable")
+    fields = [field for field in study.config["fields"]
+              if field["type"] in {"single_choice", "boolean", "ordinal"}]
+    selected = next((field for field in fields if field["key"] == field_key), None) if field_key else next(
+        (field for field in fields if field["key"] in evaluation.report.get("fields", {})), None)
+    if not selected:
+        raise ValueError("Choose a categorical field with a confusion matrix")
+    field_key = selected["key"]
+    labels = [False, True] if selected["type"] == "boolean" else [choice["code"] for choice in selected["choices"]]
+    reference_key, predicted_key = (str(reference) if reference is not None else None,
+                                    str(predicted) if predicted is not None else None)
+    if manifest.get("heldout") and (reference_key is not None or predicted_key is not None):
+        raise ValueError("Record-level metric slices are unavailable for held-out evaluations")
+    valid_label_strings = {str(label) for label in labels}
+    if ((reference_key is not None and reference_key not in valid_label_strings)
+            or (predicted_key is not None and predicted_key not in valid_label_strings)):
+        raise ValueError("Choose labels from the frozen codebook")
+
+    reference_ids = manifest.get("reference_versions", {})
+    comparison_ids = manifest.get("comparison_versions", {})
+    job_id = manifest.get("job_id")
+    item_by_record = ({item.record_id: item for item in session.scalars(
+        select(Item).where(Item.job_id == job_id)
+    )} if job_id else {})
+    rows = []
+    for record_id in manifest.get("record_ids", []):
+        reference_id = reference_ids.get(record_id)
+        annotation = session.get(Annotation, reference_id) if reference_id else None
+        if not annotation or annotation.status != "submitted":
+            continue
+        assignment = session.get(Assignment, annotation.assignment_id)
+        if (not assignment or assignment.project_id != project_id or assignment.study_id != study.id
+                or assignment.record_id != record_id or assignment.prediction_id):
+            continue
+        actual_value = annotation.values.get(field_key)
+        if job_id:
+            item = item_by_record.get(record_id)
+            output = item.result if item else {}
+            predicted_values = output.get("values") if item and item.status == "success" else None
+            prediction_id = item.id if item else None
+        else:
+            comparison_id = comparison_ids.get(record_id)
+            comparison_annotation = session.get(Annotation, comparison_id) if comparison_id else None
+            comparison_assignment = session.get(Assignment, comparison_annotation.assignment_id) if comparison_annotation else None
+            if (not comparison_annotation or comparison_annotation.status != "submitted"
+                    or not comparison_assignment or comparison_assignment.project_id != project_id
+                    or comparison_assignment.study_id != study.id or comparison_assignment.record_id != record_id
+                    or comparison_assignment.prediction_id or comparison_assignment.user_id == assignment.user_id):
+                continue
+            predicted_values = comparison_annotation.values
+            prediction_id = comparison_annotation.id
+        predicted_value = predicted_values.get(field_key) if isinstance(predicted_values, dict) else None
+        if actual_value is None or predicted_value is None:
+            continue
+        row = {"record_id": record_id, "reference_id": annotation.id, "prediction_id": prediction_id,
+               "reference_value": actual_value, "predicted_value": predicted_value}
+        if (not manifest.get("heldout")
+                and (reference_key is None or str(actual_value) == reference_key)
+                and (predicted_key is None or str(predicted_value) == predicted_key)):
+            rows.append(row)
+    return {"evaluation": evaluation,
+            "fields": [{"key": field["key"], "label": field["label"]} for field in fields
+                       if field["key"] in evaluation.report.get("fields", {})],
+            "field": selected, "labels": labels,
+            "confusion": evaluation.report.get("fields", {}).get(field_key, {}).get("confusion", {}),
+            "reference": reference_key, "predicted": predicted_key, "rows": rows}
+
+
+def evaluation_record_inspection(session: Session, project_id: str, evaluation_id: str,
+                                 record_id: str) -> dict[str, Any]:
+    """Resolve one development/annotation result to its frozen text, labels, and model provenance."""
+    evaluation = session.scalar(select(Evaluation).where(
+        Evaluation.id == evaluation_id, Evaluation.project_id == project_id
+    ))
+    if not evaluation or record_id not in evaluation.manifest.get("record_ids", []):
+        raise ValueError("Choose a record in a frozen evaluation from this project")
+    manifest = evaluation.manifest
+    if manifest.get("heldout"):
+        raise ValueError("Record-level inspection is unavailable for held-out evaluations")
+    study = session.get(Study, manifest.get("study_id"))
+    if not study or study.project_id != project_id or study.sha256 != manifest.get("study_sha256"):
+        raise ValueError("The evaluation's frozen codebook is unavailable")
+    record = project_record(session, project_id, record_id)
+    reference_id = manifest.get("reference_versions", {}).get(record_id)
+    reference = session.get(Annotation, reference_id) if reference_id else None
+    reference_assignment = session.get(Assignment, reference.assignment_id) if reference else None
+    if (not reference or reference.status != "submitted" or not reference_assignment
+            or reference_assignment.project_id != project_id or reference_assignment.study_id != study.id
+            or reference_assignment.record_id != record_id or reference_assignment.prediction_id):
+        raise ValueError("The pinned reference annotation is unavailable")
+    reference_history = list(session.scalars(select(Annotation).where(
+        Annotation.assignment_id == reference.assignment_id,
+        Annotation.created <= evaluation.created,
+    ).order_by(Annotation.revision)))
+    comparison = None
+    comparison_history = []
+    item = None
+    job = None
+    attempts = []
+    comparison_id = manifest.get("comparison_versions", {}).get(record_id)
+    if manifest.get("job_id"):
+        job = session.get(Job, manifest["job_id"])
+        if (not job or job.project_id != project_id or job.kind != "annotation"
+                or job.config.get("study_id") != study.id
+                or job.config.get("study_sha256") != manifest.get("study_sha256")):
+            raise ValueError("The evaluation's frozen prediction run is unavailable")
+        item = session.scalar(select(Item).where(Item.job_id == job.id, Item.record_id == record_id))
+        if item:
+            attempts = [{"id": attempt.id, "number": attempt.number, "status": attempt.status,
+                         "request": attempt.request, "response": attempt.response}
+                        for attempt in session.scalars(select(Attempt).where(
+                            Attempt.item_id == item.id
+                        ).order_by(Attempt.number))]
+    elif comparison_id:
+        comparison = session.get(Annotation, comparison_id)
+        comparison_assignment = session.get(Assignment, comparison.assignment_id) if comparison else None
+        if (not comparison or comparison.status != "submitted" or not comparison_assignment
+                or comparison_assignment.project_id != project_id or comparison_assignment.study_id != study.id
+                or comparison_assignment.record_id != record_id or comparison_assignment.prediction_id
+                or comparison_assignment.user_id == reference_assignment.user_id):
+            raise ValueError("The pinned comparison annotation is unavailable")
+        comparison_history = list(session.scalars(select(Annotation).where(
+            Annotation.assignment_id == comparison.assignment_id,
+            Annotation.created <= evaluation.created,
+        ).order_by(Annotation.revision)))
+    else:
+        raise ValueError("The evaluation has no pinned comparison for this record")
+
+    fields = []
+    prediction_values = (item.result.get("values") if item and item.status == "success" else None) if job else (
+        comparison.values if comparison else None)
+    for field in study.config["fields"]:
+        fields.append({"key": field["key"], "label": field["label"], "type": field["type"],
+                       "reference_value": reference.values.get(field["key"]),
+                       "comparison_value": comparison.values.get(field["key"]) if comparison else None,
+                       "prediction_value": prediction_values.get(field["key"]) if isinstance(prediction_values, dict) else None})
+    return {"evaluation": evaluation, "study": study, "record": record,
+            "reference": reference, "reference_history": reference_history,
+            "comparison": comparison, "comparison_history": comparison_history,
+            "job": job, "item": item, "attempts": attempts, "fields": fields}
 
 
 def adjudicator_candidates(session: Session, project_id: str,

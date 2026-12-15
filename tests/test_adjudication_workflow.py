@@ -56,16 +56,30 @@ def test_third_party_adjudicator_saves_immutable_drafts_and_final_revision(tmp_p
         session.add_all([selection, study])
         session.flush()
         annotation_ids = []
+        source_assignment_ids = []
+        original_annotation_snapshots = {}
         for user, code in ((first, "category_a"), (second, "category_b")):
             assignment = Assignment(project_id=project.id, study_id=study.id, record_id=record.id,
-                                    user_id=user.id, revision=1, status="submitted")
+                                    user_id=user.id, revision=2, status="submitted")
             session.add(assignment)
             session.flush()
+            source_assignment_ids.append(assignment.id)
+            prior_values = {"label": "category_b" if code == "category_a" else "category_a"}
+            prior = Annotation(assignment_id=assignment.id, revision=1, values=prior_values,
+                               status="draft", sha256=digest(prior_values))
+            session.add(prior)
+            session.flush()
+            original_annotation_snapshots[(assignment.id, prior.revision)] = (
+                prior.status, prior.values, prior.sha256
+            )
             values = {"label": code}
-            annotation = Annotation(assignment_id=assignment.id, revision=1, values=values,
+            annotation = Annotation(assignment_id=assignment.id, revision=2, values=values,
                                     status="submitted", sha256=digest(values))
             session.add(annotation)
             session.flush()
+            original_annotation_snapshots[(assignment.id, annotation.revision)] = (
+                annotation.status, annotation.values, annotation.sha256
+            )
             annotation_ids.append(annotation.id)
         evaluation = create_evaluation(session, project.id, study, selection, first.id,
                                        comparison_user_id=second.id)
@@ -112,7 +126,15 @@ def test_third_party_adjudicator_saves_immutable_drafts_and_final_revision(tmp_p
         assert [(revision.revision, revision.status) for revision in revisions] == [(1, "draft"), (2, "submitted")]
         assert revisions[0].values == revisions[1].values == {"label": "category_a"}
         assert revisions[0].sha256 != revisions[1].sha256
-        source = list(session.scalars(select(Annotation).where(Annotation.id.in_(annotation_ids))))
-        assert {tuple(item.values.items()) for item in source} == {
-            (("label", "category_a"),), (("label", "category_b"),)
+        source = list(session.scalars(select(Annotation).where(
+            Annotation.assignment_id.in_(source_assignment_ids)
+        ).order_by(Annotation.assignment_id, Annotation.revision)))
+        assert len(source) == 4
+        assert {(item.assignment_id, item.revision): (item.status, item.values, item.sha256)
+                for item in source} == original_annotation_snapshots
+        source_assignments = list(session.scalars(select(Assignment).where(
+            Assignment.id.in_(source_assignment_ids)
+        )))
+        assert {(item.id, item.revision, item.status) for item in source_assignments} == {
+            (assignment_id, 2, "submitted") for assignment_id in source_assignment_ids
         }

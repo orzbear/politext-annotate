@@ -4,7 +4,7 @@ The product direction is now defined in [PRODUCT_PLAN.md](PRODUCT_PLAN.md). Phas
 
 ## Next implementation phase
 
-Phases 2 Codebook Studio, 3 Prompt Studio, and 4 Experiment Lab are complete for their defined private-development scopes. Phase 5 Collaboration and error analysis is underway: managers can filter frozen two-annotator disagreements, assign a third team member, and collect immutable adjudication revisions. The next checklist item is to verify and preserve every original annotator label. See the verified criteria and evidence in [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md). Experiment-group metadata is not included in research ZIP exports. A synthetic municipal rapid-bus stance codebook remains available for software acceptance testing only. It is not research-validated; obtain an independently reviewed, rights-cleared codebook before making substantive research claims.
+Phases 2 Codebook Studio, 3 Prompt Studio, 4 Experiment Lab, and 5 Collaboration and error analysis are complete for their defined private-development scopes. Phase 5 now includes pairwise team-agreement reports pinned to exact annotation revisions, as well as disagreement adjudication and record-level error inspection. Phase 6 Retrieval and contextual text annotation is the next planned phase, but its entry criteria still need to be checked; no Phase 6 work has started. See the verified criteria and evidence in [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md). Experiment-group metadata is not included in research ZIP exports. A synthetic municipal rapid-bus stance codebook remains available for software acceptance testing only. It is not research-validated; obtain an independently reviewed, rights-cleared codebook before making substantive research claims.
 
 ## Remaining high-priority gaps
 
@@ -16,11 +16,10 @@ The full workflow now passes against an isolated PostgreSQL 16 test database, an
 
 Mocked OpenAI and Gemini contract fixtures cover success and common failures. Keep real-provider checks explicit, use synthetic text, document possible charges and provider retention, and never run them in ordinary CI.
 
-### 3. Research-team adjudication
+### 3. Research-team adjudication and agreement
 
-The product supports third-party adjudicator assignment and append-only draft/final decisions with immutable source-label references. Verify original-label preservation and complete the remaining Phase 5 error-inspection and reporting work.
+Phase 5 is complete: third-party adjudicator assignment, append-only draft/final decisions, original-label preservation, confusion-matrix drill-down, frozen record inspection, methods reports, and manager-only pairwise agreement summaries for three or more annotators are implemented. PostgreSQL deployment and broader operational evidence remain separate validation gaps tracked below and in the checklist.
 
-Verify that adjudication never changes original labels, then expand agreement reporting and connect error summaries to source records.
 
 ### 4. Import/export portability
 

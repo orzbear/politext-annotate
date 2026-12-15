@@ -24,6 +24,7 @@
 <section class="card">
   <h2>{{ row.external_id }}</h2>
   <p>Record <code>{{ row.record_id }}</code></p>
+  <p><a href="/p/{{ project.id }}/evaluations/{{ selected.id }}/records/{{ row.record_id }}">Inspect source text, evidence and frozen revisions</a></p>
   {% for disagreement in row.disagreements %}
   <div class="item-row"><strong>{{ disagreement.label }} ({{ disagreement.key }})</strong>
     <span>Annotator 1: {{ disagreement.reference_value|tojson }}</span>

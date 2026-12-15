@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block content %}
+<p class="eyebrow">Frozen evaluation record</p>
+<h1>{{ record.external_id }}</h1>
+{% if evaluation.manifest.kind == 'annotator_agreement' %}<p><a href="/p/{{ project.id }}/adjudication?evaluation_id={{ evaluation.id }}">Back to disagreements</a> · <a href="/p/{{ project.id }}/evaluations/{{ evaluation.id }}/metrics">Back to evaluation metrics</a></p>{% else %}<p><a href="/p/{{ project.id }}/evaluations/{{ evaluation.id }}/metrics">Back to evaluation metrics</a></p>{% endif %}
+<p>Evaluation <code>{{ evaluation.id }}</code> · record <code>{{ record.id }}</code> · frozen codebook SHA-256 <code>{{ study.sha256 }}</code></p>
+
+<section class="card">
+  <h2>Source text</h2><div id="record-text" class="text">{{ record.text }}</div>
+  <details><summary>Record metadata</summary><pre>{{ record.metadata_json|tojson(indent=2) }}</pre></details>
+</section>
+
+<section class="card">
+  <h2>Frozen labels and model comparison</h2>
+  <p>Reference annotation <code>{{ reference.id }}</code> · revision {{ reference.revision }} · SHA-256 <code>{{ reference.sha256 }}</code></p>
+  {% if comparison %}<p>Second annotator annotation <code>{{ comparison.id }}</code> · revision {{ comparison.revision }} · SHA-256 <code>{{ comparison.sha256 }}</code></p>{% endif %}
+  {% if job %}<p>Model run <code>{{ job.id }}</code> · {{ job.config.provider.provider }} / {{ job.config.provider.model }} · item outcome <strong>{{ item.status if item else 'No item recorded' }}</strong></p>{% endif %}
+  <div class="table-wrap"><table><thead><tr><th>Codebook field</th><th>Reference value</th><th>{% if job %}Model output{% else %}Second annotator{% endif %}</th></tr></thead><tbody>
+    {% for field in fields %}<tr><th>{{ field.label }} <small>({{ field.key }})</small></th><td><pre>{{ field.reference_value|tojson(indent=2) }}</pre></td><td><pre>{{ (field.prediction_value if job else field.comparison_value)|tojson(indent=2) }}</pre></td></tr>{% endfor %}
+  </tbody></table></div>
+  {% for field in fields if field.type == 'evidence' %}
+    {% if field.reference_value %}<h3>{{ field.label }} · reference evidence</h3><ul>{% for span in field.reference_value %}<li>Offsets {{ span.start }}–{{ span.end }}: <q>{{ span.text }}</q></li>{% endfor %}</ul>{% endif %}
+    {% set model_spans = field.prediction_value if job else field.comparison_value %}
+    {% if model_spans %}<h3>{{ field.label }} · {% if job %}model{% else %}second annotator{% endif %} evidence</h3><ul>{% for span in model_spans %}<li>Offsets {{ span.start }}–{{ span.end }}: <q>{{ span.text }}</q></li>{% endfor %}</ul>{% endif %}
+  {% endfor %}
+</section>
+
+<section class="card">
+  <h2>Reference annotation revision history</h2>
+  {% for revision in reference_history %}<details><summary>Revision {{ revision.revision }} · {{ revision.status }}{% if revision.id == reference.id %} · pinned by this evaluation{% endif %}</summary><p>Annotation ID <code>{{ revision.id }}</code> · SHA-256 <code>{{ revision.sha256 }}</code></p><pre>{{ revision.values|tojson(indent=2) }}</pre></details>{% else %}<p>No earlier revisions are available.</p>{% endfor %}
+</section>
+
+{% if comparison %}<section class="card">
+  <h2>Second annotator revision history</h2>
+  {% for revision in comparison_history %}<details><summary>Revision {{ revision.revision }} · {{ revision.status }}{% if revision.id == comparison.id %} · pinned by this evaluation{% endif %}</summary><p>Annotation ID <code>{{ revision.id }}</code> · SHA-256 <code>{{ revision.sha256 }}</code></p><pre>{{ revision.values|tojson(indent=2) }}</pre></details>{% else %}<p>No earlier revisions are available.</p>{% endfor %}
+</section>{% endif %}
+
+{% if job %}<section class="card">
+  <h2>Frozen model and prompt provenance</h2>
+  <p>{{ job.config.provider.provider }} · {{ job.config.provider.model }} · prompt version <code>{{ job.config.get('prompt_version', 'not recorded') }}</code> · prompt SHA-256 <code>{{ job.config.get('prompt_sha256', 'not recorded') }}</code></p>
+  {% if item %}<p><a href="/p/{{ project.id }}/items/{{ item.id }}">Inspect model response and rendered per-record request</a></p><pre>{{ item.result|tojson(indent=2) }}</pre>{% endif %}
+  <h3>Frozen prompt configuration</h3>
+  {% if job.config.study.get('prompt_sections') %}<pre>{{ job.config.study.prompt_sections|tojson(indent=2) }}</pre>{% else %}<h4>System prompt</h4><pre>{{ job.config.study.get('system_prompt', '') }}</pre><h4>User prompt</h4><pre>{{ job.config.study.get('user_prompt', '') }}</pre>{% endif %}
+  {% for attempt in attempts %}<details><summary>Attempt {{ attempt.number }} · {{ attempt.status }} · <code>{{ attempt.id }}</code></summary><h4>Rendered request</h4><pre>{{ attempt.request|tojson(indent=2) }}</pre><h4>Provider response</h4><pre>{{ attempt.response|tojson(indent=2) }}</pre></details>{% else %}<p>No provider attempt was recorded for this item.</p>{% endfor %}
+</section>{% endif %}
+{% endblock %}

@@ -4,6 +4,7 @@ import json
 import socket
 import threading
 import time
+from pathlib import Path
 
 import uvicorn
 from playwright.sync_api import sync_playwright
@@ -312,6 +313,14 @@ def test_browser_research_workflow(tmp_path, monkeypatch) -> None:
                 second_values = {"label": "category_a"}
                 session.add(Annotation(assignment_id=second_assignment.id, revision=1, values=second_values,
                                        status="submitted", sha256=digest(second_values)))
+                third_assignment = Assignment(project_id=project_id, study_id=owner_assignment.study_id,
+                                              record_id=owner_assignment.record_id, user_id=adjudicator_user.id,
+                                              revision=1, status="submitted")
+                session.add(third_assignment)
+                session.flush()
+                third_values = {"label": "category_b"}
+                session.add(Annotation(assignment_id=third_assignment.id, revision=1, values=third_values,
+                                       status="submitted", sha256=digest(third_values)))
                 study = session.get(Study, owner_assignment.study_id)
                 selection = session.scalar(select(Selection).where(
                     Selection.project_id == project_id, Selection.purpose == "annotation"))
@@ -320,10 +329,34 @@ def test_browser_research_workflow(tmp_path, monkeypatch) -> None:
                                               comparison_user_id=second_annotator.id)
                 session.flush()
                 agreement_id = agreement.id
+                disagreement_record_id = owner_assignment.record_id
+                agreement_selection_id = selection.id
+            page.goto(f"http://127.0.0.1:{port}/p/{project_id}?tab=evaluation")
+            team_form = page.locator(f"form[action='/p/{project_id}/team-agreement']")
+            team_form.locator("select[name=study_id]").select_option(label="Browser study · v1")
+            team_form.locator("select[name=selection_id]").select_option(value=agreement_selection_id)
+            team_form.get_by_role("button", name="Build team agreement report").click()
+            page.get_by_role("heading", name="Team agreement report").wait_for()
+            team_evaluation_id = page.url.rsplit("/", 1)[-1]
+            page.get_by_text("3 annotator pairs", exact=False).wait_for()
+            page.get_by_text("browser-adjudicator", exact=True).wait_for()
+            assert disagreement_record_id not in page.locator("body").inner_text()
+            methods_link = page.get_by_role("link", name="Download methods report")
+            assert methods_link.count() == 1
+            methods_response = page.request.get(f"http://127.0.0.1:{port}{methods_link.get_attribute('href')}")
+            assert methods_response.status == 200
+            assert "3 human annotators contributed" in methods_response.text()
+            page.goto(f"http://127.0.0.1:{port}/p/{project_id}?tab=evaluation")
+            assert disagreement_record_id not in page.locator("body").inner_text()
             page.goto(f"http://127.0.0.1:{port}/p/{project_id}/adjudication?evaluation_id={agreement_id}")
             page.get_by_role("heading", name="Disagreement queue").wait_for()
             page.get_by_text("category_b", exact=False).wait_for()
             page.get_by_text("category_a", exact=False).wait_for()
+            page.get_by_role("link", name="Inspect source text, evidence and frozen revisions").click()
+            assert page.locator("#record-text").inner_text()
+            page.get_by_role("heading", name="Reference annotation revision history").wait_for()
+            page.get_by_text("pinned by this evaluation").first.wait_for()
+            page.get_by_role("link", name="Back to disagreements").click()
             assignment_form = page.locator(f"form[action='/p/{project_id}/adjudication/assign']")
             assignment_form.locator("select[name=adjudicator_id]").select_option(label="browser-adjudicator")
             assignment_form.get_by_role("button", name="Assign adjudicator").click()
@@ -335,6 +368,15 @@ def test_browser_research_workflow(tmp_path, monkeypatch) -> None:
             unassigned_page.get_by_label("Username").fill("browser-second-annotator")
             unassigned_page.get_by_label("Password").fill("browser-second-password")
             unassigned_page.get_by_role("button", name="Sign in").click()
+            denied_inspection = unassigned_page.goto(
+                f"http://127.0.0.1:{port}/p/{project_id}/evaluations/{agreement_id}/records/{disagreement_record_id}")
+            assert denied_inspection and denied_inspection.status == 403
+            denied_methods = unassigned_page.goto(
+                f"http://127.0.0.1:{port}/p/{project_id}/evaluations/{agreement_id}/methods-report")
+            assert denied_methods and denied_methods.status == 403
+            denied_team_report = unassigned_page.goto(
+                f"http://127.0.0.1:{port}/p/{project_id}/team-agreement/{team_evaluation_id}")
+            assert denied_team_report and denied_team_report.status == 403
             denied_page = unassigned_page.goto(f"http://127.0.0.1:{port}{adjudication_href}")
             assert denied_page and denied_page.status == 403
             unassigned_page.close()
@@ -400,7 +442,32 @@ def test_browser_research_workflow(tmp_path, monkeypatch) -> None:
             page.get_by_role("button", name="Freeze evaluation report").click()
             page.get_by_text("valid pairs").first.wait_for()
             with factory() as session:
-                assert session.scalar(select(Evaluation).where(Evaluation.project_id == project_id))
+                evaluation_report = next((item for item in session.scalars(
+                    select(Evaluation).where(Evaluation.project_id == project_id)
+                ) if item.manifest.get("job_id") == job_id), None)
+                assert evaluation_report
+                evaluation_id = evaluation_report.id
+            with page.expect_download() as download_info:
+                page.locator(f'a[href="/p/{project_id}/evaluations/{evaluation_id}/methods-report"]').click()
+            methods_download = download_info.value
+            assert methods_download.suggested_filename == f"methods-report-{evaluation_id[:8]}.md"
+            methods_text = Path(methods_download.path()).read_text(encoding="utf-8")
+            assert evaluation_id in methods_text and job_id in methods_text
+            assert "mock-model" in methods_text and "Prompt SHA-256" in methods_text
+            assert "Synthetic policy speech" not in methods_text
+            page.locator(f'a[href="/p/{project_id}/evaluations/{evaluation_id}/metrics"]').click()
+            page.get_by_role("heading", name="Confusion matrix · Label").wait_for()
+            page.locator('a[href*="reference=category_b"][href*="predicted=category_b"]').click()
+            page.get_by_role("heading", name="Metric slice").wait_for()
+            page.locator(f'a[href^="/p/{project_id}/evaluations/{evaluation_id}/records/"]').click()
+            page.get_by_role("heading", name="Frozen model and prompt provenance").wait_for()
+            page.get_by_role("link", name="Inspect model response and rendered per-record request").wait_for()
+            page.get_by_text("mock-model", exact=False).first.wait_for()
+            page.get_by_text("You are a careful social-science research annotator", exact=False).first.wait_for()
+            page.get_by_text('"category_b"', exact=False).first.wait_for()
+            page.get_by_role("link", name="Inspect model response and rendered per-record request").click()
+            page.get_by_role("heading", name="Response inspection").wait_for()
+            page.get_by_role("heading", name="Rendered request").wait_for()
 
             page.goto(f"http://127.0.0.1:{port}/p/{project_id}?tab=exports")
             export_form = page.locator(f"form[action='/p/{project_id}/exports']")

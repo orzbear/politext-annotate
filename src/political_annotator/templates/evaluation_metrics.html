@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block content %}
+<p class="eyebrow">Evaluation inspection</p>
+<h1>Confusion matrix · {{ field.label }}</h1>
+<p><a href="/p/{{ project.id }}?tab=evaluation">Back to evaluation reports</a></p>
+<section class="card">
+  <p>Frozen {{ evaluation.manifest.kind|replace('_',' ') }} report {{ evaluation.id[:8] }}. Cells link to records with that reference/predicted label pair. Missing, invalid, refused, abstained, and inapplicable field values are excluded from the matrix; their report-level counts remain visible in the evaluation report.</p>
+  <form method="get">
+    <label>Field<select name="field" onchange="this.form.submit()">
+      {% for candidate in fields %}<option value="{{ candidate.key }}" {% if candidate.key == field.key %}selected{% endif %}>{{ candidate.label }}</option>{% endfor %}
+    </select></label>
+  </form>
+  {% if confusion %}
+  <div class="table-wrap"><table><thead><tr><th>Reference ↓ / Predicted →</th>{% for label in labels %}<th>{{ label }}</th>{% endfor %}</tr></thead>
+    <tbody>{% for actual in labels %}<tr><th>{{ actual }}</th>{% for guess in labels %}<td>{% if evaluation.manifest.heldout %}{{ confusion.get(actual|string, {}).get(guess|string, 0) }}{% else %}<a href="?field={{ field.key|urlencode }}&amp;reference={{ actual|string|urlencode }}&amp;predicted={{ guess|string|urlencode }}">{{ confusion.get(actual|string, {}).get(guess|string, 0) }}</a>{% endif %}</td>{% endfor %}</tr>{% endfor %}</tbody>
+  </table></div>
+  {% else %}<p>No categorical confusion matrix is available for this field.</p>{% endif %}
+</section>
+{% if reference is not none or predicted is not none %}
+<section class="card"><h2>Metric slice</h2><p>{{ field.label }} · reference: {{ reference }} · predicted: {{ predicted }} · {{ rows|length }} matching records</p>
+  <p>Record identifiers and pinned annotation/prediction revision IDs are shown here. Source text, evidence, prompts, and retrieved context are inspected in the next Phase 5 item.</p>
+  {% if rows %}<div class="table-wrap"><table><thead><tr><th>Record ID</th><th>Reference value</th><th>Predicted value</th><th>Reference revision</th><th>Prediction revision / item</th></tr></thead><tbody>
+  {% for row in rows %}<tr><td><a href="/p/{{ project.id }}/evaluations/{{ evaluation.id }}/records/{{ row.record_id }}">{{ row.record_id }}</a></td><td>{{ row.reference_value }}</td><td>{{ row.predicted_value }}</td><td>{{ row.reference_id }}</td><td>{{ row.prediction_id or 'Unavailable' }}</td></tr>{% endfor %}
+  </tbody></table></div>{% else %}<p>No valid record pairs are in this slice.</p>{% endif %}
+</section>
+{% endif %}
+{% endblock %}

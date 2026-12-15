@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import delete, select
@@ -54,6 +54,7 @@ from political_annotator.ingest import (
     map_records,
     parse_upload,
 )
+from political_annotator.methods_report import build_methods_report
 from political_annotator.presets import available_presets, starter_config
 from political_annotator.providers import connection_status, settings
 from political_annotator.security import (
@@ -73,6 +74,9 @@ from political_annotator.services import (
     create_evaluation,
     create_experiment,
     create_experiment_comparison,
+    create_team_agreement,
+    evaluation_metric_slice,
+    evaluation_record_inspection,
     mark_examples,
     plan_prompt_test,
     plan_run,
@@ -84,6 +88,7 @@ from political_annotator.services import (
     save_annotation,
     save_draft,
     select_records,
+    team_agreement_report,
 )
 from political_annotator.study import form_values, parse_config, render
 
@@ -750,6 +755,51 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         session.flush()
         audit(session, "evaluation_created", project_id, request.state.user.id, evaluation_id=result.id)
         return redirect(f"/p/{project_id}?tab=evaluation")
+
+    @app.post("/p/{project_id}/team-agreement")
+    async def create_team_agreement_page(project_id: str, request: Request, session: Session = Depends(context)):
+        project_access(session, request, project_id, True)
+        form = await request.form()
+        study = scoped(session, Study, str(form["study_id"]), project_id)
+        selection = scoped(session, Selection, str(form["selection_id"]), project_id)
+        report = create_team_agreement(session, project_id, study, selection)
+        session.flush()
+        audit(session, "team_agreement_created", project_id, request.state.user.id,
+              evaluation_id=report.id, selection_id=selection.id, study_id=study.id)
+        return redirect(f"/p/{project_id}/team-agreement/{report.id}")
+
+    @app.get("/p/{project_id}/team-agreement/{evaluation_id}")
+    async def team_agreement_page(project_id: str, evaluation_id: str,
+                                  request: Request, session: Session = Depends(context)):
+        project = project_access(session, request, project_id, True)
+        report = team_agreement_report(session, project_id, evaluation_id)
+        return page(request, "team_agreement.html", project=project, **report)
+
+    @app.get("/p/{project_id}/evaluations/{evaluation_id}/metrics")
+    async def evaluation_metrics(project_id: str, evaluation_id: str, request: Request,
+                                 field: str | None = None, reference: str | None = None,
+                                 predicted: str | None = None, session: Session = Depends(context)):
+        project = project_access(session, request, project_id, True)
+        inspection = evaluation_metric_slice(session, project_id, evaluation_id, field, reference, predicted)
+        return page(request, "evaluation_metrics.html", project=project, **inspection)
+
+    @app.get("/p/{project_id}/evaluations/{evaluation_id}/records/{record_id}")
+    async def evaluation_record(project_id: str, evaluation_id: str, record_id: str,
+                                request: Request, session: Session = Depends(context)):
+        project = project_access(session, request, project_id, True)
+        inspection = evaluation_record_inspection(session, project_id, evaluation_id, record_id)
+        return page(request, "evaluation_record.html", project=project, **inspection)
+
+    @app.get("/p/{project_id}/evaluations/{evaluation_id}/methods-report")
+    async def evaluation_methods_report(project_id: str, evaluation_id: str,
+                                       request: Request, session: Session = Depends(context)):
+        project_access(session, request, project_id, True)
+        report = build_methods_report(session, project_id, evaluation_id)
+        return Response(
+            content=report,
+            media_type="text/markdown",
+            headers={"Content-Disposition": f'attachment; filename="methods-report-{evaluation_id[:8]}.md"'},
+        )
 
     @app.get("/p/{project_id}/adjudication")
     async def adjudication_page(project_id: str, request: Request, evaluation_id: str | None = None,
