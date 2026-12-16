@@ -32,7 +32,7 @@ def main() -> None:
     engine, factory = database()
     if args.command == "init":
         migrate(engine)
-        print("Schema version 1 ready. Create your administrator with pta create-user owner --admin.")
+        print("Database schema initialized. Create your administrator with pta create-user owner --admin.")
     elif args.command in {"create-user", "reset-password"}:
         password = getpass.getpass("Password (12+ characters): ")
         if getpass.getpass("Repeat password: ") != password:

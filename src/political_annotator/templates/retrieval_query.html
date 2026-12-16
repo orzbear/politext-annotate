@@ -1,0 +1,15 @@
+{% extends 'base.html' %}
+{% block content %}
+<a href="/p/{{ project.id }}?tab=prompts#retrieval-query-run">← {{ project.name }}</a>
+<h1>Recorded retrieval query</h1>
+<section class="card">
+  <p>Method: {{ event.method }} · source version {{ source_version.number }} · SHA-256 <code>{{ event.sha256 }}</code></p>
+  <p>Source version SHA-256: <code>{{ event.source_version_sha256 }}</code></p>
+  {% if event.target_record_id %}<p>Target record excluded: <code>{{ event.target_record_id }}</code> · text hash <code>{{ event.target_text_sha256 }}</code></p>{% endif %}
+  <h2>Query</h2><pre>{{ event.query }}</pre>
+  <h2>Parameters</h2><pre>{{ event.parameters|tojson(indent=2) }}</pre>
+  <h2>Selected items and ranking</h2><pre>{{ {"selected_items": event.selected_items, "ranking": event.ranking}|tojson(indent=2) }}</pre>
+  <h2>Exact rendered context</h2><pre>{{ event.rendered_context }}</pre>
+  <p>Rendered context SHA-256: <code>{{ event.rendered_context_sha256 }}</code></p>
+</section>
+{% endblock %}

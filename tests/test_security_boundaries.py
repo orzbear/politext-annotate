@@ -4,6 +4,7 @@ import time
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from political_annotator.app import create_app
 from political_annotator.db import Job, Login, Member, Project, User, database, migrate
@@ -76,6 +77,11 @@ def test_project_isolation_and_annotator_manager_boundary(secured_app) -> None:
                   "adjudicator_id": "untrusted"},
             follow_redirects=False,
         ).status_code == 403
+        assert annotator.post(
+            f"/p/{private_project}/delete",
+            data={"csrf": "annotator-csrf", "project_name": "Private synthetic project",
+                  "confirm_delete": "yes"}, follow_redirects=False,
+        ).status_code == 403
         denied = annotator.post(f"/p/{private_project}/assign", data={"csrf": "annotator-csrf"}, follow_redirects=False)
         assert denied.status_code == 403
     with authenticated_client(app, secured_app, "owner") as owner:
@@ -108,5 +114,34 @@ def test_export_download_cannot_escape_job_artifact_directory(secured_app, tmp_p
         assert owner.get(f"/p/{private_project}/exports/{job_id}/%2e%2e%2foutside.txt").status_code == 404
     with authenticated_client(app, secured_app, "annotator") as annotator:
         assert annotator.get(f"/p/{private_project}/exports/{job_id}/research-package.zip").status_code == 403
+        assert annotator.post(
+            f"/p/{private_project}/exports/{job_id}/delete-artifacts",
+            data={"csrf": "annotator-csrf", "confirm_delete": "yes"}, follow_redirects=False,
+        ).status_code == 403
     with authenticated_client(app, secured_app, "outsider") as outsider:
         assert outsider.get(f"/p/{private_project}/exports/{job_id}/research-package.zip").status_code == 404
+
+
+def test_project_deletion_requires_exact_confirmation_and_no_active_jobs(secured_app) -> None:
+    app = create_app(factory=secured_app["factory"], secret=secured_app["secret"])
+    private_project = secured_app["projects"]["private"]
+    with secured_app["factory"].begin() as session:
+        session.add(Job(project_id=private_project, kind="annotation", status="queued", config={}))
+    with authenticated_client(app, secured_app, "owner") as owner:
+        wrong_name = owner.post(
+            f"/p/{private_project}/delete",
+            data={"csrf": "owner-csrf", "project_name": "not the project",
+                  "confirm_delete": "yes"}, follow_redirects=False,
+        )
+        assert wrong_name.status_code == 400
+        blocked = owner.post(
+            f"/p/{private_project}/delete",
+            data={"csrf": "owner-csrf", "project_name": "Private synthetic project",
+                  "confirm_delete": "yes"}, follow_redirects=False,
+        )
+        assert blocked.status_code == 400
+    with secured_app["factory"]() as session:
+        assert session.get(Project, private_project) is not None
+        assert session.scalar(select(Job).where(
+            Job.project_id == private_project, Job.status == "queued",
+        )) is not None

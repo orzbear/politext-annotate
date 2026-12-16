@@ -4,7 +4,7 @@ The product direction is now defined in [PRODUCT_PLAN.md](PRODUCT_PLAN.md). Phas
 
 ## Next implementation phase
 
-Phases 2 Codebook Studio, 3 Prompt Studio, 4 Experiment Lab, and 5 Collaboration and error analysis are complete for their defined private-development scopes. Phase 5 now includes pairwise team-agreement reports pinned to exact annotation revisions, as well as disagreement adjudication and record-level error inspection. Phase 6 Retrieval and contextual text annotation is the next planned phase, but its entry criteria still need to be checked; no Phase 6 work has started. See the verified criteria and evidence in [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md). Experiment-group metadata is not included in research ZIP exports. A synthetic municipal rapid-bus stance codebook remains available for software acceptance testing only. It is not research-validated; obtain an independently reviewed, rights-cleared codebook before making substantive research claims.
+Phases 2–6 are complete for their defined private-development and synthetic-acceptance scopes. Phase 7 implementation and its formative real-text pilot gate are complete. The full test suite and v9-to-v10 migration passed against disposable PostgreSQL 16. The pilot used a rights-restricted Australian Hansard package already present in the prior project, plus existing human references and saved model runs; no new provider call occurred. See [PHASE7_PILOT_REPORT.md](PHASE7_PILOT_REPORT.md) and [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md). Its 120-record evaluation sample was compared across configurations, so a fresh locked holdout and double-coded human references remain needed for confirmatory claims. HTTPS deployment, container restart recovery, and backup/restore acceptance remain unverified. Before substantive retrieval claims, each project still needs its own labelled development sample, no-retrieval baseline, independent references, and reviewed codebook. Retrieval-quality validation against human judgments is not yet recorded. Stored-data redaction does not scrub independent backups, and historical hashes may no longer describe rewritten content. Experiment-group and raw retrieval-query records are not included as complete database entities in research ZIP exports; the methods report documents retrieval settings and query text while excluding retrieved passages; ZIP run provenance omits raw examples and rendered context. A synthetic municipal rapid-bus stance codebook remains software acceptance material only, not research validated.
 
 ## Remaining high-priority gaps
 
@@ -31,11 +31,10 @@ Add a validated setup-only import that excludes corpus data, labels, sessions, a
 ## Medium priority
 
 - Add real provider usage/cost records with pricing timestamps and currency.
-- Add queue pagination, search, and progress polling.
-- Add retention/deletion controls for text, prompts, provider responses, and exports.
-- Add redaction and provider-exclusion controls for sensitive metadata.
-- Add PostgreSQL backup/restore and deployment documentation.
-- Add release versioning, license, changelog, and fresh-checkout installation checks.
+- Add search and filtering for large datasets, assignments, and audit events; job progress and run-item pagination are implemented.
+- Review whether additional per-entity retention controls are needed; stored-data literal redaction is available for metadata, prompts, provider history, and retrieval events. Whole-project automatic retention expires all linked project rows and job artifacts; per-entity lifetimes are not configurable, and database/artifact backups remain separate copies.
+- Run and record an isolated PostgreSQL plus artifact-volume backup/restore drill using the procedures in [OPERATIONS.md](OPERATIONS.md); the current document is a runbook, not operational verification.
+- Release preparation: the owner chose private/unlicensed status for now; the versioning policy and changelog are documented. Before any public release, verify hosting visibility, refresh and review the dependency lock/notices, clear data rights, complete a fully isolated fresh-checkout install, and inspect the exact archive from a reviewed release commit. See [RELEASE_POLICY.md](RELEASE_POLICY.md) and [RELEASE_REVIEW.md](RELEASE_REVIEW.md).
 
 ## Design principle
 

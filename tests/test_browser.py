@@ -8,7 +8,7 @@ from pathlib import Path
 
 import uvicorn
 from playwright.sync_api import sync_playwright
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from political_annotator.app import create_app
 from political_annotator.db import (
@@ -16,14 +16,21 @@ from political_annotator.db import (
     AdjudicationRevision,
     Annotation,
     Assignment,
+    Attempt,
+    Audit,
     Dataset,
     DatasetVersion,
     Evaluation,
+    Experiment,
+    ExperimentRun,
     Item,
     Job,
+    Login,
     Member,
     Project,
     Record,
+    RetrievalQuery,
+    RetrievalSourceVersion,
     Selection,
     Study,
     User,
@@ -76,6 +83,24 @@ def test_browser_research_workflow(tmp_path, monkeypatch) -> None:
             page.get_by_role("heading", name="Browser workflow").wait_for()
             project_id = page.url.rstrip("/").split("/")[-1]
 
+            page.goto(f"http://127.0.0.1:{port}/p/{project_id}?tab=privacy")
+            retention_form = page.locator(f"form[action='/p/{project_id}/retention']")
+            retention_form.locator("select[name=artifact_retention_days]").select_option("30")
+            retention_form.get_by_role("button", name="Save retention period").click()
+            assert page.locator(f"form[action='/p/{project_id}/retention'] select[name=artifact_retention_days]").input_value() == "30"
+            with factory() as session:
+                assert session.get(Project, project_id).artifact_retention_days == 30
+            project_retention_form = page.locator(f"form[action='/p/{project_id}/data-retention']")
+            project_retention_form.locator("select[name=data_retention_days]").select_option("365")
+            project_retention_form.get_by_role("button", name="Save project data-retention period").click()
+            assert page.locator(
+                f"form[action='/p/{project_id}/data-retention'] select[name=data_retention_days]"
+            ).input_value() == "365"
+            with factory() as session:
+                project = session.get(Project, project_id)
+                assert project and project.data_retention_days == 365
+                assert project.data_retention_expires_at > time.time()
+
             page.goto(f"http://127.0.0.1:{port}/p/{project_id}?tab=data")
             page.locator('input[type="file"]').set_input_files({
                 "name": "synthetic.csv",
@@ -102,6 +127,26 @@ def test_browser_research_workflow(tmp_path, monkeypatch) -> None:
                 records = list(session.scalars(select(Record).where(Record.version_id == version.id).order_by(Record.position)))
                 record_ids = [record.id for record in records]
                 version_id = version.id
+
+            page.goto(f"http://127.0.0.1:{port}/p/{project_id}?tab=data")
+            page.get_by_label("Source dataset version").select_option(version_id)
+            page.get_by_label("Structural unit").select_option("sentence")
+            page.get_by_role("button", name="Create child-record version").click()
+            with factory() as session:
+                segmented_version = session.scalar(select(DatasetVersion).where(
+                    DatasetVersion.dataset_id == dataset.id,
+                    DatasetVersion.id != version_id,
+                ))
+                assert segmented_version
+                segmented_version_id = segmented_version.id
+                assert segmented_version.manifest["source"]["dataset_version_id"] == version_id
+                segment_count = segmented_version.manifest["count"]
+            page.goto(f"http://127.0.0.1:{port}/p/{project_id}/records?version_id={segmented_version_id}")
+            page.get_by_text("Metadata and provenance", exact=True).first.click()
+            page.get_by_text("Parent record", exact=False).first.wait_for()
+            page.get_by_text("Structural context window (parent plus adjacent segments)", exact=True).first.click()
+            assert page.locator("article.card details").nth(1).get_attribute("open") is not None
+            assert segment_count == 3
 
             page.goto(f"http://127.0.0.1:{port}/p/{project_id}?tab=study")
             page.get_by_role("heading", name="Study draft").wait_for()
@@ -278,6 +323,7 @@ def test_browser_research_workflow(tmp_path, monkeypatch) -> None:
             page.get_by_role("heading", name="Prompt iteration").wait_for()
             page.get_by_role("button", name="Create frozen comparison report").click()
             page.get_by_text("0 shared references", exact=False).wait_for()
+            page.get_by_text("Robustness and label stability across run pairs").wait_for()
             page.locator("details").evaluate_all("nodes => nodes.forEach(node => node.open = true)")
             page.get_by_text("Changed from baseline: prompt_sha256").wait_for()
             page.get_by_text("changed predictions", exact=False).first.wait_for()
@@ -291,6 +337,107 @@ def test_browser_research_workflow(tmp_path, monkeypatch) -> None:
             page.get_by_role("status").filter(has_text="submitted").wait_for()
             owner_assignment_id = page.url.rsplit("/", 1)[-1]
             with factory.begin() as session:
+                development_selection = session.scalar(select(Selection).where(
+                    Selection.project_id == project_id, Selection.purpose == "development"
+                ))
+                development_study = session.scalar(select(Study).where(
+                    Study.project_id == project_id, Study.number == 1
+                ))
+                assert development_selection and development_study
+                development_selection_id = development_selection.id
+                development_study_id = development_study.id
+                target_record_id = next(
+                    record_id for record_id in record_ids
+                    if record_id not in development_selection.record_ids
+                )
+                target_selection = Selection(
+                    project_id=project_id, version_id=version_id,
+                    name="Retrieval target sample", purpose="development", seed=21,
+                    record_ids=[target_record_id],
+                )
+                session.add(target_selection)
+                session.flush()
+                target_selection_id = target_selection.id
+                for record_id in development_selection.record_ids:
+                    assignment = session.scalar(select(Assignment).where(
+                        Assignment.project_id == project_id,
+                        Assignment.study_id == development_study.id,
+                        Assignment.record_id == record_id,
+                        Assignment.user_id == user_id,
+                        Assignment.prediction_id == "",
+                    ))
+                    if not assignment:
+                        assignment = Assignment(project_id=project_id, study_id=development_study.id,
+                                                record_id=record_id, user_id=user_id)
+                        session.add(assignment)
+                        session.flush()
+                    if assignment.status != "submitted":
+                        values = {"label": "category_a"}
+                        assignment.revision += 1
+                        assignment.status = "submitted"
+                        session.add(Annotation(assignment_id=assignment.id, revision=assignment.revision,
+                                               values=values, status="submitted", sha256=digest(values)))
+            page.goto(f"http://127.0.0.1:{port}/p/{project_id}?tab=prompts")
+            source_form = page.locator(f"form[action='/p/{project_id}/retrieval-sources']")
+            source_form.locator("select[name=study_id]").select_option(value=development_study_id)
+            source_form.locator("select[name=selection_id]").select_option(value=development_selection_id)
+            source_form.locator("select[name=annotator_id]").select_option(value=user_id)
+            source_form.locator("input[name=name]").fill("Browser labelled development source")
+            source_form.get_by_role("button", name="Create immutable source version").click()
+            page.get_by_role("heading", name="Browser labelled development source").wait_for()
+            page.get_by_text("2 labelled examples", exact=False).wait_for()
+            with factory() as session:
+                source_version = session.scalar(select(RetrievalSourceVersion).order_by(
+                    RetrievalSourceVersion.created.desc()))
+                assert source_version
+                pinned_record_id = source_version.manifest["record_ids"][0]
+                pinned_text = session.get(Record, pinned_record_id).text
+                source_version_id = source_version.id
+            page.goto(f"http://127.0.0.1:{port}/p/{project_id}?tab=experiments")
+            controlled_form = page.locator(f"form[action='/p/{project_id}/experiments/retrieval-comparison']")
+            controlled_form.locator("input[name=name]").fill("Browser retrieval comparison")
+            controlled_form.locator("select[name=study_id]").select_option(development_study_id)
+            controlled_form.locator("select[name=target_selection_id]").select_option(target_selection_id)
+            controlled_form.locator("select[name=source_version_id]").select_option(source_version_id)
+            controlled_form.locator("textarea[name=query]").fill("Synthetic policy examples")
+            controlled_form.locator("input[name=example_count]").fill("1")
+            controlled_form.locator("select[name=provider]").select_option("openai")
+            controlled_form.locator("input[name=model]").fill("synthetic-browser-retrieval-model")
+            controlled_form.get_by_role("button", name="Prepare the three comparison runs").click()
+            page.get_by_role("heading", name="Browser retrieval comparison").wait_for()
+            with factory() as session:
+                controlled_experiment = session.scalar(select(Experiment).where(
+                    Experiment.project_id == project_id,
+                    Experiment.name == "Browser retrieval comparison",
+                ))
+                assert controlled_experiment
+                controlled_runs = list(session.execute(
+                    select(ExperimentRun, Job)
+                    .join(Job, Job.id == ExperimentRun.job_id)
+                    .where(ExperimentRun.experiment_id == controlled_experiment.id)
+                    .order_by(ExperimentRun.position)
+                ))
+                assert [job.config["phase6_condition"] for _, job in controlled_runs] == [
+                    "no_examples", "fixed_examples", "retrieved_examples",
+                ]
+                assert all(job.status == "preview" for _, job in controlled_runs)
+            page.goto(f"http://127.0.0.1:{port}/p/{project_id}?tab=prompts")
+            retrieval_form = page.locator(f"form[action='/p/{project_id}/retrieval-queries']")
+            retrieval_form.locator("select[name=source_version_id]").select_option(source_version_id)
+            retrieval_form.locator("select[name=target_selection_id]").select_option(target_selection_id)
+            retrieval_form.locator("textarea[name=query]").fill("Synthetic policy examples")
+            retrieval_form.locator("input[name=target_record_id]").fill(target_record_id)
+            retrieval_form.locator("textarea[name=pinned_record_ids]").fill(pinned_record_id)
+            retrieval_form.locator("input[name=limit]").fill("1")
+            retrieval_form.get_by_role("button", name="Run retrieval and save provenance").click()
+            page.get_by_role("heading", name="Recorded retrieval query").wait_for()
+            page.get_by_text(pinned_text, exact=False).wait_for()
+            retrieval_query_id = page.url.rstrip("/").split("/")[-1]
+            with factory() as session:
+                recorded_query = session.get(RetrievalQuery, retrieval_query_id)
+                assert recorded_query and recorded_query.target_record_id == target_record_id
+                assert recorded_query.selected_items[0]["record_id"] == pinned_record_id
+            with factory.begin() as session:
                 owner_assignment = session.get(Assignment, owner_assignment_id)
                 owner = session.get(User, user_id)
                 project = session.get(Project, project_id)
@@ -301,6 +448,7 @@ def test_browser_research_workflow(tmp_path, monkeypatch) -> None:
                                         password=hash_password("browser-adjudicator-password", 12))
                 session.add_all([second_annotator, adjudicator_user])
                 session.flush()
+                second_annotator_id = second_annotator.id
                 session.add_all([
                     Member(project_id=project_id, user_id=second_annotator.id, role="annotator"),
                     Member(project_id=project_id, user_id=adjudicator_user.id, role="annotator"),
@@ -374,6 +522,21 @@ def test_browser_research_workflow(tmp_path, monkeypatch) -> None:
             denied_methods = unassigned_page.goto(
                 f"http://127.0.0.1:{port}/p/{project_id}/evaluations/{agreement_id}/methods-report")
             assert denied_methods and denied_methods.status == 403
+            denied_retrieval_query = unassigned_page.goto(
+                f"http://127.0.0.1:{port}/p/{project_id}/retrieval-queries/{retrieval_query_id}")
+            assert denied_retrieval_query and denied_retrieval_query.status == 403
+            with factory() as session:
+                second_annotator_csrf = session.scalar(select(Login.csrf).where(
+                    Login.user_id == second_annotator_id
+                ))
+            assert second_annotator_csrf
+            denied_source = unassigned_page.request.post(
+                f"http://127.0.0.1:{port}/p/{project_id}/retrieval-sources",
+                data={"csrf": second_annotator_csrf, "study_id": development_study_id,
+                      "selection_id": development_selection_id, "annotator_id": second_annotator_id,
+                      "name": "Unauthorized source"},
+            )
+            assert denied_source.status == 403
             denied_team_report = unassigned_page.goto(
                 f"http://127.0.0.1:{port}/p/{project_id}/team-agreement/{team_evaluation_id}")
             assert denied_team_report and denied_team_report.status == 403
@@ -412,7 +575,7 @@ def test_browser_research_workflow(tmp_path, monkeypatch) -> None:
             selection_options = page.locator("select[name=selection_id] option").all_text_contents()
             assert any("Annotation" in option for option in selection_options), f"Project page omitted persisted selections: {selection_options}"
             page.get_by_label("Study version").select_option(label="Browser study · v1")
-            page.get_by_label("Record selection").select_option(index=0)
+            page.get_by_label("Record selection").select_option(label="Annotation · annotation · 2 records")
             page.get_by_label("Provider").select_option("openai")
             page.get_by_label("Model identifier").fill("mock-model")
             page.get_by_role("button", name="Preview run").click()
@@ -427,16 +590,45 @@ def test_browser_research_workflow(tmp_path, monkeypatch) -> None:
                 assert tick(factory, lambda _config, _request: {"complete": True, "values": {"label": "category_b"}})
             page.reload()
             page.get_by_text("completed").wait_for()
+            with factory.begin() as session:
+                session.add_all(Item(job_id=job_id, record_id=None, status="success") for _ in range(52))
+            page.goto(f"http://127.0.0.1:{port}/p/{project_id}/jobs/{job_id}")
+            assert "Items 1 to 50 of 54" in page.locator("body").inner_text()
+            page.get_by_role("link", name="Next page").click()
+            assert "Items 51 to 54 of 54" in page.locator("body").inner_text()
+            page.get_by_role("link", name="Previous page").click()
+            assert "Items 1 to 50 of 54" in page.locator("body").inner_text()
+            page.get_by_text("Prepare an alternative-model run", exact=True).click()
+            alternative_form = page.locator(
+                f"form[action='/p/{project_id}/jobs/{job_id}/alternative-model']"
+            )
+            alternative_form.locator("input[name=model]").fill("mock-alternative-model")
+            alternative_form.get_by_role("button", name="Prepare alternative-model preview").click()
+            page.get_by_text("preview", exact=False).first.wait_for()
+            alternative_job_id = page.url.rsplit("/", 1)[-1]
+            page.get_by_text(f"run {job_id[:8]}", exact=False).wait_for()
+            with factory() as session:
+                source_job = session.get(Job, job_id)
+                alternative_job = session.get(Job, alternative_job_id)
+                assert source_job and alternative_job
+                assert alternative_job.status == "preview"
+                assert alternative_job.config["alternative_model_of"] == source_job.id
+                assert alternative_job.config["provider"]["model"] == "mock-alternative-model"
+                assert alternative_job.config["record_ids"] == source_job.config["record_ids"]
+                assert alternative_job.config["study_sha256"] == source_job.config["study_sha256"]
+            with factory.begin() as session:
+                session.execute(delete(Item).where(Item.job_id == job_id, Item.record_id.is_(None)))
 
             page.goto(f"http://127.0.0.1:{port}/p/{project_id}?tab=evaluation")
             evaluation_form = page.locator(f"form[action='/p/{project_id}/evaluate']")
             with factory() as session:
                 completed_run = session.get(Job, job_id)
                 assert completed_run and completed_run.project_id == project_id and completed_run.kind == "annotation"
+                run_selection_id = completed_run.config["selection_id"]
             evaluation_jobs = evaluation_form.locator("select[name=job_id] option").all_text_contents()
             assert any("mock-model" in option for option in evaluation_jobs), f"Evaluation form omitted run {job_id}: {evaluation_jobs}"
             evaluation_form.locator("select[name=study_id]").select_option(label="Browser study · v1")
-            evaluation_form.locator("select[name=selection_id]").select_option(index=0)
+            evaluation_form.locator("select[name=selection_id]").select_option(value=run_selection_id)
             evaluation_form.locator("select[name=reference_user_id]").select_option(label="browser-owner")
             evaluation_form.locator("select[name=job_id]").select_option(value=job_id)
             page.get_by_role("button", name="Freeze evaluation report").click()
@@ -474,9 +666,21 @@ def test_browser_research_workflow(tmp_path, monkeypatch) -> None:
             export_form.locator("select[name=study_id]").select_option(label="Browser study · v1")
             export_form.locator("select[name=source]").select_option("ai")
             export_form.locator("select[name=job_id]").select_option(value=job_id)
+            privacy_controls = [
+                "include_source_text", "include_metadata", "include_identifiers",
+                "include_free_text_values", "include_prompt_content", "include_provider_provenance",
+            ]
+            for control in privacy_controls:
+                assert export_form.locator(f"input[name={control}]").is_checked()
+            export_form.locator("input[name=include_source_text]").uncheck()
+            export_form.locator("input[name=include_metadata]").uncheck()
             page.get_by_role("button", name="Build export package").click()
             page.get_by_role("heading", name="Export job").wait_for()
             export_id = page.url.rsplit("/", 1)[-1]
+            with factory() as session:
+                export_job = session.get(Job, export_id)
+                assert export_job and export_job.config["privacy_options"]["include_source_text"] is False
+                assert export_job.config["privacy_options"]["include_metadata"] is False
             assert tick(factory)
             page.reload()
             download_link = page.get_by_role("link", name="Download research-package.zip")
@@ -484,9 +688,49 @@ def test_browser_research_workflow(tmp_path, monkeypatch) -> None:
                 download_link.click()
             download = download_info.value
             assert download.suggested_filename == "research-package.zip"
+            page.get_by_text("Delete generated export files", exact=True).click()
+            page.get_by_label("I understand these generated files will be permanently deleted.").check()
+            page.get_by_role("button", name="Delete generated files").click()
+            page.get_by_text("Generated export files were deleted.", exact=False).wait_for()
+            assert page.get_by_role("link", name="Download research-package.zip").count() == 0
             with factory() as session:
                 assert session.get(Job, export_id).status == "completed"
+                assert session.get(Job, export_id).result["artifacts_deleted_at"]
                 assert session.scalar(select(Study).where(Study.project_id == project_id))
+
+            page.goto(f"http://127.0.0.1:{port}/p/{project_id}?tab=privacy")
+            provider_policy_form = page.locator(f"form[action='/p/{project_id}/privacy']").first
+            provider_policy_form.locator("textarea[name=redaction_terms]").fill("synthetic")
+            provider_policy_form.get_by_role("button", name="Save provider privacy policy").click()
+            page.get_by_text("Apply redactions to data already stored", exact=True).click()
+            redaction_form = page.locator(f"form[action='/p/{project_id}/privacy']").nth(1)
+            redaction_form.get_by_label("Type the exact project name, Browser workflow, to confirm").fill("Browser workflow")
+            redaction_form.get_by_role("button", name="Apply current redaction terms to stored data").click()
+            with factory() as session:
+                redacted_records = list(session.scalars(select(Record).join(DatasetVersion).join(Dataset)
+                                                        .where(Dataset.project_id == project_id)))
+                assert redacted_records
+                assert all("[REDACTED]" in str(record.metadata_json) for record in redacted_records)
+                assert session.scalar(select(Audit).where(
+                    Audit.action == "project_stored_data_redacted", Audit.project_id == project_id,
+                ))
+            page.get_by_text("Permanently delete Browser workflow", exact=True).click()
+            page.locator(f"form[action='/p/{project_id}/delete'] input[name=project_name]").fill("Browser workflow")
+            page.locator(f"form[action='/p/{project_id}/delete'] input[name=confirm_delete]").check()
+            page.get_by_role("button", name="Delete project and all its data").click()
+            page.get_by_role("heading", name="Projects").wait_for()
+            with factory() as session:
+                assert session.get(Project, project_id) is None
+                assert session.scalar(select(Audit).where(
+                    Audit.action == "project_data_deleted", Audit.project_id.is_(None),
+                ))
+                assert session.scalar(select(Job).where(Job.project_id == project_id)) is None
+                assert session.scalar(select(Record).join(DatasetVersion).join(Dataset)
+                                      .where(Dataset.project_id == project_id)) is None
+                assert session.scalar(select(Annotation).limit(1)) is None
+                assert session.scalar(select(Attempt).limit(1)) is None
+                assert session.scalar(select(RetrievalQuery).limit(1)) is None
+                assert session.get(User, user_id) is not None
 
             browser.close()
     finally:

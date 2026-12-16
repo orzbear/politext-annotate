@@ -26,6 +26,9 @@ from political_annotator.db import (
     Member,
     Project,
     Record,
+    RetrievalQuery,
+    RetrievalSource,
+    RetrievalSourceVersion,
     Selection,
     Study,
     User,
@@ -33,6 +36,7 @@ from political_annotator.db import (
     digest,
 )
 from political_annotator.metrics import evaluate, ratio
+from political_annotator.privacy import normalize_provider_policy, redact_provider_request
 from political_annotator.providers import settings
 from political_annotator.study import MEASUREMENT_LEVELS, render, validate_config, validate_values
 
@@ -44,6 +48,19 @@ def project_record(session: Session, project_id: str, record_id: str) -> Record:
     if not record:
         raise ValueError("Record does not belong to this project")
     return record
+
+
+def document_root_id(session: Session, project_id: str, record: Record) -> str:
+    """Resolve a record or segment to its original document with cycle checks."""
+    current = record
+    seen = {record.id}
+    while current.parent_record_id:
+        parent_id = current.parent_record_id
+        if parent_id in seen:
+            raise ValueError("Record parent lineage contains a cycle")
+        current = project_record(session, project_id, parent_id)
+        seen.add(current.id)
+    return current.id
 
 
 def save_draft(session: Session, project: Project, config: dict[str, Any], revision: int) -> None:
@@ -74,6 +91,10 @@ def require_development_records(session: Session, project_id: str, record_ids: l
     session.execute(select(Project.id).where(Project.id == project_id).with_for_update())
     heldout_ids = {rid for selection in session.scalars(select(Selection).where(Selection.project_id == project_id, Selection.purpose == "heldout")) for rid in selection.record_ids}
     heldout_hashes = set(session.scalars(select(Record.text_hash).where(Record.id.in_(heldout_ids))))
+    heldout_roots = {
+        document_root_id(session, project_id, project_record(session, project_id, record_id))
+        for record_id in heldout_ids
+    }
     development_ids = {rid for selection in session.scalars(select(Selection).where(
         Selection.project_id == project_id, Selection.purpose == "development"
     )) for rid in selection.record_ids}
@@ -81,8 +102,9 @@ def require_development_records(session: Session, project_id: str, record_ids: l
     seen_hashes: set[str] = set()
     for record_id in record_ids:
         record = project_record(session, project_id, record_id)
-        if record.id in heldout_ids or record.text_hash in heldout_hashes:
-            raise ValueError("Held-out texts cannot be used to develop prompts or codebooks")
+        if (record.id in heldout_ids or record.text_hash in heldout_hashes
+                or document_root_id(session, project_id, record) in heldout_roots):
+            raise ValueError("Held-out texts or sibling segments cannot be used to develop prompts or codebooks")
         if record.id not in development_ids:
             raise ValueError("Prompt previews, examples, and drafting require development-selected records")
         if record.text_hash in seen_hashes:
@@ -114,13 +136,26 @@ def select_records(session: Session, project: Project, version_id: str, purpose:
         raise ValueError("Unknown dataset version")
     records = list(session.scalars(select(Record).where(Record.version_id == version.id)))
     excluded: set[str] = set()
+    excluded_roots: set[str] = set()
     if purpose in {"heldout", "development"}:
         opposite = "development" if purpose == "heldout" else "heldout"
         ids = {rid for selection in session.scalars(select(Selection).where(Selection.project_id == project.id, Selection.purpose == opposite)) for rid in selection.record_ids}
         excluded.update(session.scalars(select(Record.text_hash).where(Record.id.in_(ids))))
+        excluded_roots.update(
+            document_root_id(session, project.id, project_record(session, project.id, record_id))
+            for record_id in ids
+        )
         if purpose == "heldout":
-            excluded.update(session.scalars(select(ExampleUse.text_hash).where(ExampleUse.project_id == project.id)))
-            excluded.update(project_record(session, project.id, rid).text_hash for rid in project.draft.get("example_ids", []))
+            used_records = list(session.scalars(select(Record).join(
+                ExampleUse, ExampleUse.record_id == Record.id
+            ).where(ExampleUse.project_id == project.id)))
+            excluded.update(record.text_hash for record in used_records)
+            excluded_roots.update(document_root_id(session, project.id, record) for record in used_records)
+            draft_examples = [project_record(session, project.id, rid)
+                              for rid in project.draft.get("example_ids", [])]
+            excluded.update(record.text_hash for record in draft_examples)
+            excluded_roots.update(document_root_id(session, project.id, record)
+                                  for record in draft_examples)
             evaluated_holdout_ids = {
                 rid
                 for evaluation in session.scalars(select(Evaluation).where(Evaluation.project_id == project.id))
@@ -128,7 +163,12 @@ def select_records(session: Session, project: Project, version_id: str, purpose:
                 for rid in evaluation.manifest.get("record_ids", [])
             }
             excluded.update(session.scalars(select(Record.text_hash).where(Record.id.in_(evaluated_holdout_ids))))
-    records = [r for r in records if r.text_hash not in excluded]
+            excluded_roots.update(
+                document_root_id(session, project.id, project_record(session, project.id, record_id))
+                for record_id in evaluated_holdout_ids
+            )
+    records = [r for r in records if r.text_hash not in excluded
+               and document_root_id(session, project.id, r) not in excluded_roots]
     if purpose in {"development", "heldout"}:
         unique_records, seen_hashes = [], set()
         for record in records:
@@ -144,6 +184,112 @@ def select_records(session: Session, project: Project, version_id: str, purpose:
                           seed=seed, record_ids=[r.id for r in records[:count]])
     session.add(selection)
     return selection
+
+
+def create_development_example_source_version(
+    session: Session,
+    project_id: str,
+    study: Study,
+    selection: Selection,
+    annotator_id: str,
+    source_name: str = "",
+    source_id: str | None = None,
+    actor_id: str | None = None,
+) -> tuple[RetrievalSource, RetrievalSourceVersion]:
+    """Append a frozen source version from one annotator's submitted development labels."""
+    if study.project_id != project_id or selection.project_id != project_id:
+        raise ValueError("Study and selection must belong to this project")
+    if selection.purpose != "development":
+        raise ValueError("Retrieval example sources require a development selection")
+    if not selection.record_ids or len(selection.record_ids) != len(set(selection.record_ids)):
+        raise ValueError("Development selection must contain unique records")
+    if not study.sha256 or study.sha256 != digest(study.config):
+        raise ValueError("Published study hash does not match its frozen configuration")
+    annotator = session.get(User, annotator_id)
+    project = session.get(Project, project_id)
+    if not annotator or not annotator.active or not project:
+        raise ValueError("Choose an active project annotator")
+    member = session.scalar(select(Member).where(
+        Member.project_id == project_id, Member.user_id == annotator_id
+    ))
+    if project.owner_id != annotator_id and not member:
+        raise ValueError("Choose an active project annotator")
+
+    records = require_development_records(session, project_id, selection.record_ids)
+    if any(record.version_id != selection.version_id for record in records):
+        raise ValueError("Development selection records must belong to its frozen dataset version")
+    assignments = session.scalars(select(Assignment).where(
+        Assignment.project_id == project_id,
+        Assignment.study_id == study.id,
+        Assignment.user_id == annotator_id,
+        Assignment.record_id.in_(selection.record_ids),
+        Assignment.prediction_id == "",
+        Assignment.status == "submitted",
+    ))
+    annotations_by_record: dict[str, Annotation] = {}
+    for assignment in assignments:
+        annotation = session.scalar(select(Annotation).where(
+            Annotation.assignment_id == assignment.id,
+            Annotation.revision == assignment.revision,
+            Annotation.status == "submitted",
+        ))
+        if annotation:
+            annotations_by_record[assignment.record_id] = annotation
+    if set(annotations_by_record) != set(selection.record_ids):
+        raise ValueError("The selected annotator must have a submitted label for every development record")
+
+    if source_id:
+        source = session.scalar(select(RetrievalSource).where(
+            RetrievalSource.id == source_id, RetrievalSource.project_id == project_id
+        ).with_for_update())
+        if not source:
+            raise ValueError("Choose a retrieval source from this project")
+        if source.kind != "labelled_development_examples":
+            raise ValueError("This retrieval source has an unsupported source type")
+    else:
+        normalized_name = source_name.strip()
+        if not normalized_name or len(normalized_name) > 200:
+            raise ValueError("Name the new retrieval source (maximum 200 characters)")
+        if session.scalar(select(RetrievalSource.id).where(
+            RetrievalSource.project_id == project_id, RetrievalSource.name == normalized_name
+        )):
+            raise ValueError("A source with that name already exists; select it to add a new version")
+        source = RetrievalSource(project_id=project_id, name=normalized_name,
+                                 kind="labelled_development_examples")
+        session.add(source)
+        session.flush()
+
+    by_id = {record.id: record for record in records}
+    manifest = {
+        "kind": "labelled_development_examples",
+        "study_id": study.id,
+        "study_sha256": study.sha256,
+        "dataset_version_id": selection.version_id,
+        "selection_id": selection.id,
+        "selection_sha256": digest(selection.record_ids),
+        "record_ids": list(selection.record_ids),
+        "annotator_id": annotator.id,
+        "items": [
+            {
+                "record_id": record_id,
+                "text_sha256": by_id[record_id].text_hash,
+                "annotation_id": annotations_by_record[record_id].id,
+                "annotation_sha256": annotations_by_record[record_id].sha256,
+                "values": annotations_by_record[record_id].values,
+            }
+            for record_id in selection.record_ids
+        ],
+    }
+    current_version = session.scalar(select(func.max(RetrievalSourceVersion.number)).where(
+        RetrievalSourceVersion.source_id == source.id
+    )) or 0
+    version = RetrievalSourceVersion(source_id=source.id, number=current_version + 1,
+                                     manifest=manifest, sha256=digest(manifest))
+    session.add(version)
+    audit(session, "retrieval_source_version_created", project_id, actor_id, source_id=source.id,
+          source_version=current_version + 1, selection_id=selection.id, study_id=study.id,
+          item_count=len(manifest["items"]))
+    return source, version
 
 
 def assign(session: Session, project_id: str, study: Study, record_ids: list[str], user_id: str) -> None:
@@ -212,29 +358,39 @@ def plan_run(session: Session, project_id: str, study: Study, selection: Selecti
         raise ValueError("Study and selection must belong to this project")
     frozen_study_config = deepcopy(study_config if study_config is not None else study.config)
     provider = settings(provider)
+    project = session.get(Project, project_id)
+    if not project:
+        raise ValueError("Project is unavailable")
+    privacy_policy = normalize_provider_policy(project.provider_policy)
     ids = selection.record_ids[:limit] if limit > 0 else selection.record_ids
     if not ids:
         raise ValueError("Run needs at least one record")
     first_record = project_record(session, project_id, ids[0])
-    preview = render(frozen_study_config, first_record.text, first_record.metadata_json,
-                     first_record.id, first_record.text_hash)
+    preview = redact_provider_request(render(
+        frozen_study_config, first_record.text, first_record.metadata_json,
+        first_record.id, first_record.text_hash,
+    ), privacy_policy)
     request_hashes = {}
     for record_id in ids:
         record = first_record if record_id == first_record.id else project_record(session, project_id, record_id)
-        rendered = preview if record.id == first_record.id else render(
-            frozen_study_config, record.text, record.metadata_json, record.id, record.text_hash
+        rendered = preview if record.id == first_record.id else redact_provider_request(
+            render(frozen_study_config, record.text, record.metadata_json, record.id, record.text_hash),
+            privacy_policy,
         )
         request_hashes[record_id] = rendered_request_hash(provider, rendered)
     prompt_version, prompt_sha256 = prompt_fingerprint(frozen_study_config)
     estimate = None
     if provider.get("pricing"):
-        total_chars = sum(len(render(frozen_study_config, record.text, record.metadata_json,
-                                    record.id, record.text_hash)["user"]) + len(preview["system"])
+        total_chars = sum(len(redact_provider_request(render(
+                                    frozen_study_config, record.text, record.metadata_json,
+                                    record.id, record.text_hash), privacy_policy)["user"])
+                          + len(preview["system"])
                           for rid in ids for record in [project_record(session, project_id, rid)])
         estimate = ((total_chars / 4) * provider["pricing"]["input_per_million"] + len(ids) * provider["generation"]["max_output_tokens"] * provider["pricing"]["output_per_million"]) / 1_000_000
     config = {"study_id": study.id, "study_sha256": study.sha256, "study": frozen_study_config,
               "selection_id": selection.id, "record_ids": ids, "provider": provider,
               "prompt_version": prompt_version, "prompt_sha256": prompt_sha256,
+              "provider_policy": privacy_policy, "provider_policy_sha256": digest(privacy_policy),
               "request_sha256_by_record": request_hashes,
               "preview": preview, "estimated_usd": estimate, "estimate_note": "Approximate input tokens plus maximum output tokens; not a billing guarantee."}
     if run_metadata:
@@ -245,6 +401,63 @@ def plan_run(session: Session, project_id: str, study: Study, selection: Selecti
     session.flush()
     session.add_all(Item(job_id=job.id, record_id=rid) for rid in ids)
     return job
+
+
+def plan_alternative_model_run(session: Session, source_job: Job, provider: dict[str, Any],
+                               actor_id: str) -> Job:
+    """Prepare a new preview with the same frozen sample and prompt, using another model."""
+    if source_job.kind != "annotation":
+        raise ValueError("Alternative-model runs can only be prepared from annotation jobs")
+    source_config = source_job.config
+    config_to_verify = dict(source_config)
+    source_config_sha256 = config_to_verify.pop("sha256", None)
+    if not source_config_sha256 or digest(config_to_verify) != source_config_sha256:
+        raise ValueError("The source run's frozen configuration failed its integrity check")
+    study = session.get(Study, source_config.get("study_id"))
+    selection = session.get(Selection, source_config.get("selection_id"))
+    if (not study or study.project_id != source_job.project_id or not selection
+            or selection.project_id != source_job.project_id):
+        raise ValueError("The source run's frozen study or selection is unavailable")
+    if selection.purpose == "heldout":
+        raise ValueError("Alternative models cannot be tuned or prepared from held-out selections")
+    if selection.purpose not in {"development", "annotation"}:
+        raise ValueError("Alternative models require a development or annotation selection")
+    record_ids = source_config.get("record_ids")
+    if (not isinstance(record_ids, list) or not record_ids
+            or record_ids != selection.record_ids[:len(record_ids)]):
+        raise ValueError("The source run must use a nonempty prefix of its frozen selection")
+    source_provider = settings(source_config.get("provider", {}))
+    alternate_provider = settings(provider)
+    if alternate_provider["provider"] != source_provider["provider"]:
+        raise ValueError("Choose an alternative model from the source run's provider")
+    if alternate_provider["model"] == source_provider["model"]:
+        raise ValueError("Choose a different model identifier for the alternative run")
+    if alternate_provider["generation"] != source_provider["generation"]:
+        raise ValueError("Alternative-model previews must keep generation settings constant")
+
+    reserved = {
+        "study_id", "study_sha256", "study", "selection_id", "record_ids", "provider",
+        "prompt_version", "prompt_sha256", "request_sha256_by_record", "preview",
+        "provider_policy", "provider_policy_sha256",
+        "estimated_usd", "estimate_note", "sha256", "phase6_comparison_id",
+        "phase6_condition", "phase6_example_count", "alternative_model_of",
+    }
+    metadata = {key: deepcopy(value) for key, value in source_config.items() if key not in reserved}
+    metadata["alternative_model_of"] = source_job.id
+    metadata["alternative_model_note"] = (
+        "Prepared from a frozen run; sample, codebook, prompt, and generation settings are preserved."
+    )
+    alternative = plan_run(
+        session, source_job.project_id, study, selection, alternate_provider,
+        limit=len(record_ids), study_config=source_config["study"], run_metadata=metadata,
+    )
+    if alternative.config["record_ids"] != record_ids:
+        raise ValueError("The alternative model could not preserve the source run's exact targets")
+    audit(session, "alternative_model_run_prepared", source_job.project_id, actor_id,
+          source_job_id=source_job.id, job_id=alternative.id,
+          provider=alternate_provider["provider"], model=alternate_provider["model"],
+          target_count=len(record_ids))
+    return alternative
 
 
 def plan_prompt_test(session: Session, project: Project, study: Study, selection: Selection,
@@ -369,6 +582,39 @@ def create_experiment_comparison(session: Session, project_id: str, experiment: 
         selection, record_ids = _development_run_sample(session, project_id, job)
         if selection.id != experiment.selection_id or record_ids != experiment.record_ids:
             raise ValueError("Experiment contains a run that no longer matches its frozen sample")
+    phase6_conditions = [job.config.get("phase6_condition") for job in jobs]
+    is_phase6_comparison = any(condition is not None for condition in phase6_conditions)
+    if is_phase6_comparison:
+        expected_conditions = ["no_examples", "fixed_examples", "retrieved_examples"]
+        if (phase6_conditions != expected_conditions
+                or len({job.config.get("phase6_comparison_id") for job in jobs}) != 1):
+            raise ValueError("A controlled Phase 6 comparison needs one no-example, one fixed, and one retrieved run")
+        shared_configs = []
+        for job in jobs:
+            config_without_examples = deepcopy(job.config["study"])
+            config_without_examples["examples"] = []
+            config_without_examples["example_ids"] = []
+            shared_configs.append({
+                "study": digest(config_without_examples),
+                "study_sha256": job.config.get("study_sha256"),
+                "provider": job.config.get("provider"),
+                "selection_id": job.config.get("selection_id"),
+                "record_ids": job.config.get("record_ids"),
+            })
+        if len({digest(config) for config in shared_configs}) != 1:
+            raise ValueError("Phase 6 conditions must hold codebook, instructions, model, settings, and targets constant")
+        counts = [len(job.config["study"].get("examples", [])) for job in jobs]
+        if counts != [0, counts[1], counts[1]] or counts[1] < 1:
+            raise ValueError("Fixed and retrieved Phase 6 conditions must have equal positive example counts")
+        provenance = jobs[2].config.get("retrieval_provenance")
+        event = session.get(RetrievalQuery, provenance.get("query_id")) if isinstance(provenance, dict) else None
+        if (not event or event.project_id != project_id
+                or event.sha256 != provenance.get("query_sha256")
+                or event.source_version_sha256 != provenance.get("source_version_sha256")
+                or len(event.selected_items) != counts[2]
+                or [item.get("record_id") for item in event.selected_items]
+                != [item.get("record_id") for item in jobs[2].config["study"]["examples"]]):
+            raise ValueError("Retrieved condition must pin its exact versioned query and selected passages")
     profiles = [_experiment_profile(job) for job in jobs]
     same_definition = len({profile["study_sha256"] for profile in profiles}) == 1
     if reference_user_id and not same_definition:
@@ -377,6 +623,8 @@ def create_experiment_comparison(session: Session, project_id: str, experiment: 
     shared_references: dict[str, dict[str, Any]] = {}
     reference_versions: dict[str, str] = {}
     metric_config = None
+    if is_phase6_comparison and not reference_user_id:
+        raise ValueError("Controlled Phase 6 comparisons require an independent reference annotator")
     if reference_user_id:
         baseline = jobs[0]
         study = session.get(Study, baseline.config["study_id"])
@@ -401,6 +649,8 @@ def create_experiment_comparison(session: Session, project_id: str, experiment: 
                 reference_versions[assignment.record_id] = annotation.id
         if not shared_references:
             raise ValueError("No submitted independent reference labels exist for the experiment sample and selected annotator")
+        if is_phase6_comparison and set(shared_references) != set(experiment.record_ids):
+            raise ValueError("Controlled Phase 6 comparisons require reference labels for every frozen target")
 
     run_reports = []
     item_maps: list[dict[str, Item]] = []
@@ -452,6 +702,8 @@ def create_experiment_comparison(session: Session, project_id: str, experiment: 
                 comparison_type = "configuration_variant"
         run_reports.append({
             "job_id": job.id,
+            "phase6_condition": job.config.get("phase6_condition"),
+            "phase6_example_count": len(job.config["study"].get("examples", [])),
             "status": job.status,
             "configuration": profile,
             "changed_dimensions_from_baseline": [dimension for dimension in dimensions
@@ -505,6 +757,59 @@ def create_experiment_comparison(session: Session, project_id: str, experiment: 
                                "changed_request_hash_count": changed_request_hashes,
                                "per_record": per_record})
 
+    robustness_pairs = []
+    for left_index, right_index in combinations(range(len(jobs)), 2):
+        left_job, right_job = jobs[left_index], jobs[right_index]
+        left_items, right_items = item_maps[left_index], item_maps[right_index]
+        same_definition = profiles[left_index]["study_sha256"] == profiles[right_index]["study_sha256"]
+        field_specs = (left_job.config["study"].get("fields", []) if same_definition else [])
+        status_agreement = 0
+        jointly_valid = 0
+        field_counts = {field["key"]: {"compared": 0, "agreeing": 0}
+                        for field in field_specs if field.get("key")}
+        for record_id in experiment.record_ids:
+            left_item, right_item = left_items.get(record_id), right_items.get(record_id)
+            left_status = left_item.status if left_item else "missing"
+            right_status = right_item.status if right_item else "missing"
+            status_agreement += left_status == right_status
+            if left_status != "success" or right_status != "success":
+                continue
+            jointly_valid += 1
+            left_values = left_item.result.get("values", {})
+            right_values = right_item.result.get("values", {})
+            if not isinstance(left_values, dict) or not isinstance(right_values, dict):
+                continue
+            for field in field_specs:
+                key = field.get("key")
+                if not key or key not in left_values or key not in right_values:
+                    continue
+                left_value, right_value = left_values[key], right_values[key]
+                if field.get("type") == "multiple_choice":
+                    left_value = sorted(left_value) if isinstance(left_value, list) else left_value
+                    right_value = sorted(right_value) if isinstance(right_value, list) else right_value
+                field_counts[key]["compared"] += 1
+                field_counts[key]["agreeing"] += left_value == right_value
+        for field_count in field_counts.values():
+            field_count["agreement_rate"] = ratio(field_count["agreeing"], field_count["compared"])
+        left_profile, right_profile = profiles[left_index], profiles[right_index]
+        changed_dimensions = [dimension for dimension in dimensions
+                              if left_profile[dimension] != right_profile[dimension]]
+        robustness_pairs.append({
+            "left_job_id": left_job.id,
+            "right_job_id": right_job.id,
+            "changed_dimensions": changed_dimensions,
+            "same_codebook": same_definition,
+            "requested_count": len(experiment.record_ids),
+            "status_agreement_count": status_agreement,
+            "status_agreement_rate": ratio(status_agreement, len(experiment.record_ids)),
+            "jointly_valid_count": jointly_valid,
+            "jointly_valid_coverage": ratio(jointly_valid, len(experiment.record_ids)),
+            "label_stability_by_field": field_counts,
+            "label_stability_note": ("Descriptive exact agreement on jointly valid predictions; it is not a validity score."
+                                     if same_definition else
+                                     "Field-level agreement is withheld because the codebook hashes differ."),
+        })
+
     study = session.get(Study, jobs[0].config["study_id"])
     manifest = {
         "kind": "experiment_comparison",
@@ -528,8 +833,54 @@ def create_experiment_comparison(session: Session, project_id: str, experiment: 
                                if not shared_references else None),
         "runs": run_reports,
         "differences_from_baseline": run_differences,
+        "robustness": {
+            "policy": "All explicitly grouped runs use the same frozen ordered development sample; every run pair is summarized.",
+            "pairs": robustness_pairs,
+        },
         "reference_revision_policy": "All run metrics use the exact same frozen annotation revision IDs listed in the manifest.",
     }
+    if is_phase6_comparison:
+        condition_runs = {run["phase6_condition"]: run for run in run_reports}
+        accuracy_by_condition = {}
+        for condition, run in condition_runs.items():
+            fields = (run.get("metrics") or {}).get("fields", {})
+            accuracy_by_condition[condition] = {
+                key: metric.get("accuracy") for key, metric in fields.items()
+                if isinstance(metric, dict) and type(metric.get("accuracy")) in {int, float}
+            }
+        paired_changes = []
+        condition_pairs = (("no_examples", "fixed_examples"),
+                           ("no_examples", "retrieved_examples"),
+                           ("fixed_examples", "retrieved_examples"))
+        for left, right in condition_pairs:
+            left_run, right_run = condition_runs[left], condition_runs[right]
+            left_accuracy, right_accuracy = accuracy_by_condition[left], accuracy_by_condition[right]
+            paired_changes.append({
+                "left_condition": left,
+                "right_condition": right,
+                "accuracy_delta_by_field": {
+                    key: right_accuracy[key] - left_accuracy[key]
+                    for key in left_accuracy.keys() & right_accuracy.keys()
+                },
+                "prediction_coverage_delta": (
+                    right_run["prediction_coverage"] - left_run["prediction_coverage"]
+                ),
+                "estimated_cost_delta_usd": (
+                    right_run["cost_estimate_usd_from_reported_usage"]
+                    - left_run["cost_estimate_usd_from_reported_usage"]
+                    if (right_run["cost_estimate_usd_from_reported_usage"] is not None
+                        and left_run["cost_estimate_usd_from_reported_usage"] is not None)
+                    else None
+                ),
+            })
+        report["phase6_paired_changes"] = {
+            "example_count": counts[1],
+            "conditions": expected_conditions,
+            "comparisons": paired_changes,
+            "accuracy_note": ("Deltas use identical pinned targets and reference revisions; an empty field map means labels or supported accuracy are unavailable."),
+            "cost_note": "Cost deltas use provider-reported usage and configured prices; null means unavailable.",
+            "interpretation_note": "Positive accuracy, coverage, or cost deltas are not assumed to be improvements; inspect negative and inconclusive results as well.",
+        }
     evaluation = Evaluation(project_id=project_id, manifest=manifest, report=report)
     session.add(evaluation)
     return evaluation
@@ -899,7 +1250,7 @@ def evaluation_metric_slice(session: Session, project_id: str, evaluation_id: st
 
 
 def evaluation_record_inspection(session: Session, project_id: str, evaluation_id: str,
-                                 record_id: str) -> dict[str, Any]:
+                                 record_id: str, run_job_id: str | None = None) -> dict[str, Any]:
     """Resolve one development/annotation result to its frozen text, labels, and model provenance."""
     evaluation = session.scalar(select(Evaluation).where(
         Evaluation.id == evaluation_id, Evaluation.project_id == project_id
@@ -929,9 +1280,19 @@ def evaluation_record_inspection(session: Session, project_id: str, evaluation_i
     item = None
     job = None
     attempts = []
+    retrieval_event = None
+    retrieval_passages = []
     comparison_id = manifest.get("comparison_versions", {}).get(record_id)
-    if manifest.get("job_id"):
-        job = session.get(Job, manifest["job_id"])
+    prediction_job_id = manifest.get("job_id")
+    experiment_job_ids = manifest.get("job_ids")
+    if experiment_job_ids:
+        if not run_job_id or run_job_id not in experiment_job_ids:
+            raise ValueError("Choose a run from this frozen experiment comparison")
+        prediction_job_id = run_job_id
+    elif run_job_id and run_job_id != prediction_job_id:
+        raise ValueError("Choose the prediction run pinned by this evaluation")
+    if prediction_job_id:
+        job = session.get(Job, prediction_job_id)
         if (not job or job.project_id != project_id or job.kind != "annotation"
                 or job.config.get("study_id") != study.id
                 or job.config.get("study_sha256") != manifest.get("study_sha256")):
@@ -943,6 +1304,22 @@ def evaluation_record_inspection(session: Session, project_id: str, evaluation_i
                         for attempt in session.scalars(select(Attempt).where(
                             Attempt.item_id == item.id
                         ).order_by(Attempt.number))]
+            provenance = job.config.get("retrieval_provenance")
+            if provenance:
+                from political_annotator.retrieval import verify_retrieval_prediction
+
+                retrieval_event = verify_retrieval_prediction(
+                    session, project_id, provenance, job.config["study"].get("examples", []),
+                    selection_id=job.config.get("selection_id", ""),
+                    record_ids=job.config.get("record_ids", []),
+                )
+                ranking = {entry["record_id"]: entry for entry in retrieval_event.ranking}
+                retrieval_passages = [{
+                    **example,
+                    "rank": ranking[example["record_id"]]["rank"],
+                    "score": ranking[example["record_id"]]["score"],
+                    "pinned": ranking[example["record_id"]]["pinned"],
+                } for example in job.config["study"].get("examples", [])]
     elif comparison_id:
         comparison = session.get(Annotation, comparison_id)
         comparison_assignment = session.get(Assignment, comparison.assignment_id) if comparison else None
@@ -969,7 +1346,8 @@ def evaluation_record_inspection(session: Session, project_id: str, evaluation_i
     return {"evaluation": evaluation, "study": study, "record": record,
             "reference": reference, "reference_history": reference_history,
             "comparison": comparison, "comparison_history": comparison_history,
-            "job": job, "item": item, "attempts": attempts, "fields": fields}
+            "job": job, "item": item, "attempts": attempts, "fields": fields,
+            "retrieval_event": retrieval_event, "retrieval_passages": retrieval_passages}
 
 
 def adjudicator_candidates(session: Session, project_id: str,
@@ -1090,10 +1468,13 @@ def drafting_request(config: dict[str, Any], examples: list[dict[str, Any]]) -> 
 
 def prepare_drafting(session: Session, project: Project, provider: dict[str, Any]) -> Job:
     config = deepcopy(project.draft)
+    privacy_policy = normalize_provider_policy(project.provider_policy)
     # Exclusion is recorded before submission; even failed drafting attempts stay development-only.
     examples = mark_examples(session, project.id, config.get("example_ids", []), "ai_drafting")
     job = Job(project_id=project.id, kind="drafting", config={"provider": settings(provider),
-              "request": drafting_request(config, examples), "draft_revision": project.revision,
+              "request": redact_provider_request(drafting_request(config, examples), privacy_policy),
+              "provider_policy": privacy_policy, "provider_policy_sha256": digest(privacy_policy),
+              "draft_revision": project.revision,
               "example_ids": config.get("example_ids", [])})
     session.add(job)
     session.flush()

@@ -76,6 +76,12 @@ class Project(Row):
     owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
     draft: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     revision: Mapped[int] = mapped_column(Integer, default=0)
+    provider_policy: Mapped[dict[str, Any]] = mapped_column(JSON, default=lambda: {
+        "allow_external_provider": True, "redaction_terms": [],
+    })
+    artifact_retention_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    data_retention_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    data_retention_expires_at: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class Member(Row):
@@ -109,6 +115,11 @@ class Record(Row):
     text_hash: Mapped[str] = mapped_column(String(64))
     position: Mapped[int] = mapped_column(Integer)
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    parent_record_id: Mapped[str | None] = mapped_column(ForeignKey("records.id"), nullable=True)
+    segment_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    start_offset: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    end_offset: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    segmentation_sha256: Mapped[str] = mapped_column(String(64), default="")
 
 
 class Study(Row):
@@ -128,6 +139,42 @@ class Selection(Row):
     purpose: Mapped[str] = mapped_column(String(30))
     seed: Mapped[int] = mapped_column(Integer)
     record_ids: Mapped[list[str]] = mapped_column(JSON)
+
+
+class RetrievalSource(Row):
+    __tablename__ = "retrieval_sources"
+    __table_args__ = (UniqueConstraint("project_id", "name"),)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    kind: Mapped[str] = mapped_column(String(50), default="labelled_development_examples")
+
+
+class RetrievalSourceVersion(Row):
+    __tablename__ = "retrieval_source_versions"
+    __table_args__ = (UniqueConstraint("source_id", "number"),)
+    source_id: Mapped[str] = mapped_column(ForeignKey("retrieval_sources.id"), index=True)
+    number: Mapped[int] = mapped_column(Integer)
+    manifest: Mapped[dict[str, Any]] = mapped_column(JSON)
+    sha256: Mapped[str] = mapped_column(String(64))
+
+
+class RetrievalQuery(Row):
+    """Content-hashed provenance for one retrieval and its rendered example context."""
+    __tablename__ = "retrieval_queries"
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    source_version_id: Mapped[str] = mapped_column(ForeignKey("retrieval_source_versions.id"), index=True)
+    source_version_sha256: Mapped[str] = mapped_column(String(64))
+    actor_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    target_record_id: Mapped[str] = mapped_column(String(36), default="")
+    target_text_sha256: Mapped[str] = mapped_column(String(64), default="")
+    query: Mapped[str] = mapped_column(Text)
+    method: Mapped[str] = mapped_column(String(30))
+    parameters: Mapped[dict[str, Any]] = mapped_column(JSON)
+    selected_items: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    ranking: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    rendered_context: Mapped[str] = mapped_column(Text)
+    rendered_context_sha256: Mapped[str] = mapped_column(String(64))
+    sha256: Mapped[str] = mapped_column(String(64))
 
 
 class Experiment(Row):
@@ -276,9 +323,9 @@ def migrate(engine) -> None:
         Migration.__table__.create(connection, checkfirst=True)
         with Session(bind=connection) as session:
             versions = {version for (version,) in session.query(Migration.version).all()}
-            if any(version > 4 for version in versions):
+            if any(version > 10 for version in versions):
                 raise ValueError("Database schema is newer than this application")
-            if any(version not in {1, 2, 3, 4} for version in versions):
+            if any(version not in {1, 2, 3, 4, 5, 6, 7, 8, 9, 10} for version in versions):
                 raise ValueError("Database schema has an unsupported migration history")
             if not versions:
                 Base.metadata.create_all(connection)
@@ -304,6 +351,75 @@ def migrate(engine) -> None:
                 Adjudication.__table__.create(connection, checkfirst=True)
                 AdjudicationRevision.__table__.create(connection, checkfirst=True)
                 session.add(Migration(version=4))
+                session.flush()
+                versions.add(4)
+            if 5 not in versions:
+                RetrievalSource.__table__.create(connection, checkfirst=True)
+                RetrievalSourceVersion.__table__.create(connection, checkfirst=True)
+                session.add(Migration(version=5))
+                session.flush()
+                versions.add(5)
+            if 6 not in versions:
+                RetrievalQuery.__table__.create(connection, checkfirst=True)
+                session.add(Migration(version=6))
+                session.flush()
+                versions.add(6)
+            if 7 not in versions:
+                record_columns = {
+                    column["name"] for column in connection.dialect.get_columns(connection, "records")
+                }
+                additions = {
+                    "parent_record_id": "VARCHAR(36) REFERENCES records(id)",
+                    "segment_index": "INTEGER",
+                    "start_offset": "INTEGER",
+                    "end_offset": "INTEGER",
+                    "segmentation_sha256": "VARCHAR(64) NOT NULL DEFAULT ''",
+                }
+                for name, sql_type in additions.items():
+                    if name not in record_columns:
+                        connection.exec_driver_sql(
+                            f"ALTER TABLE records ADD COLUMN {name} {sql_type}"
+                        )
+                session.add(Migration(version=7))
+                session.flush()
+                versions.add(7)
+            if 8 not in versions:
+                project_columns = {
+                    column["name"] for column in connection.dialect.get_columns(connection, "projects")
+                }
+                if "provider_policy" not in project_columns:
+                    connection.exec_driver_sql(
+                        "ALTER TABLE projects ADD COLUMN provider_policy JSON NOT NULL "
+                        "DEFAULT '{\"allow_external_provider\": true, \"redaction_terms\": []}'"
+                    )
+                session.add(Migration(version=8))
+                session.flush()
+                versions.add(8)
+            if 9 not in versions:
+                project_columns = {
+                    column["name"] for column in connection.dialect.get_columns(connection, "projects")
+                }
+                if "artifact_retention_days" not in project_columns:
+                    connection.exec_driver_sql(
+                        "ALTER TABLE projects ADD COLUMN artifact_retention_days INTEGER"
+                    )
+                session.add(Migration(version=9))
+                session.flush()
+                versions.add(9)
+            if 10 not in versions:
+                project_columns = {
+                    column["name"] for column in connection.dialect.get_columns(connection, "projects")
+                }
+                additions = {
+                    "data_retention_days": "INTEGER",
+                    "data_retention_expires_at": "FLOAT",
+                }
+                for name, sql_type in additions.items():
+                    if name not in project_columns:
+                        connection.exec_driver_sql(
+                            f"ALTER TABLE projects ADD COLUMN {name} {sql_type}"
+                        )
+                session.add(Migration(version=10))
                 session.flush()
 
 

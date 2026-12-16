@@ -1,5 +1,10 @@
 "use strict";
 
+const jobProgress = document.querySelector("#job-progress[data-auto-refresh]");
+if (jobProgress && Number(jobProgress.dataset.autoRefresh) > 0) {
+  window.setTimeout(() => window.location.reload(), Number(jobProgress.dataset.autoRefresh) * 1000);
+}
+
 const el = (tag, text, attrs = {}) => {
   const node = document.createElement(tag);
   if (text !== undefined) node.textContent = text;

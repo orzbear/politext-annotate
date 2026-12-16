@@ -6,7 +6,6 @@ import hmac
 import json
 import os
 import time
-from collections import Counter
 from copy import deepcopy
 from difflib import unified_diff
 from pathlib import Path
@@ -16,7 +15,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -38,15 +37,22 @@ from political_annotator.db import (
     Migration,
     Project,
     Record,
+    RetrievalQuery,
+    RetrievalSource,
+    RetrievalSourceVersion,
     Selection,
     Study,
     User,
-    artifact_root,
     audit,
     database,
     digest,
 )
-from political_annotator.exports import plan_export
+from political_annotator.exports import (
+    export_artifact_folder,
+    export_artifacts_expired,
+    plan_export,
+    remove_export_artifact_folder,
+)
 from political_annotator.ingest import (
     MAX_COMBINED_UPLOAD,
     MAX_UPLOAD,
@@ -56,7 +62,15 @@ from political_annotator.ingest import (
 )
 from political_annotator.methods_report import build_methods_report
 from political_annotator.presets import available_presets, starter_config
+from political_annotator.privacy import (
+    normalize_provider_policy,
+    redact_project_stored_data,
+    redact_provider_request,
+)
+from political_annotator.project_erasure import erase_project_data
 from political_annotator.providers import connection_status, settings
+from political_annotator.retrieval import retrieve_and_record, verify_retrieval_query
+from political_annotator.retrieval_experiments import prepare_retrieval_comparison
 from political_annotator.security import (
     hash_password,
     make_login_csrf,
@@ -65,12 +79,17 @@ from political_annotator.security import (
     verify_login_csrf,
     verify_password,
 )
+from political_annotator.segmentation import (
+    create_segmented_dataset_version,
+    structural_context_window,
+)
 from political_annotator.services import (
     add_experiment_run,
     adjudication_queue,
     adjudicator_candidates,
     assign,
     assign_adjudication,
+    create_development_example_source_version,
     create_evaluation,
     create_experiment,
     create_experiment_comparison,
@@ -78,6 +97,7 @@ from political_annotator.services import (
     evaluation_metric_slice,
     evaluation_record_inspection,
     mark_examples,
+    plan_alternative_model_run,
     plan_prompt_test,
     plan_run,
     prepare_drafting,
@@ -125,7 +145,10 @@ def prompt_test_inspection(session: Session, job: Job, target_record_id: str | N
     codebook = {"fields": study["fields"]}
     if "decision_rules" in study:
         codebook["decision_rules"] = study["decision_rules"]
-    rendered_request = render(study, record.text, record.metadata_json, record.id, record.text_hash)
+    privacy_policy = normalize_provider_policy(job.config.get("provider_policy", {}))
+    rendered_request = redact_provider_request(
+        render(study, record.text, record.metadata_json, record.id, record.text_hash), privacy_policy,
+    )
     request_sha256 = rendered_request_hash(job.config["provider"], rendered_request)
     frozen_request_sha256 = job.config.get("request_sha256_by_record", {}).get(record.id)
     if frozen_request_sha256 and frozen_request_sha256 != request_sha256:
@@ -223,6 +246,9 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         member = session.scalar(select(Member).where(Member.project_id == project_id, Member.user_id == user.id))
         if not project or not (user.admin or project.owner_id == user.id or member):
             raise HTTPException(404, "Project not found")
+        if (project.data_retention_expires_at is not None
+                and time.time() >= project.data_retention_expires_at):
+            raise HTTPException(410, "Project retention deadline has passed; deletion is pending worker cleanup")
         can_manage = user.admin or project.owner_id == user.id or (member and member.role == "manager")
         if manager and not can_manage:
             raise HTTPException(403, "Project manager permission required")
@@ -307,7 +333,7 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
     @app.get("/p/{project_id}")
     async def project_page(project_id: str, request: Request, tab: str = "data", session: Session = Depends(context)):
         project = project_access(session, request, project_id)
-        if tab not in {"data", "study", "prompts", "experiments", "annotate", "runs", "evaluation", "exports", "members"}:
+        if tab not in {"data", "study", "prompts", "experiments", "annotate", "runs", "evaluation", "exports", "members", "privacy"}:
             raise HTTPException(404, "Page not found")
         manager = request.state.manager
         if not manager and tab != "annotate":
@@ -343,11 +369,103 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         owner = session.get(User, project.owner_id)
         people = [owner] + [u for _, u in members if u.id != project.owner_id]
         evaluations = list(session.scalars(select(Evaluation).where(Evaluation.project_id == project_id).order_by(Evaluation.created.desc()))) if manager else []
+        retrieval_sources = list(session.scalars(select(RetrievalSource).where(
+            RetrievalSource.project_id == project_id
+        ).order_by(RetrievalSource.name))) if manager else []
+        retrieval_source_versions: dict[str, list[RetrievalSourceVersion]] = {}
+        if retrieval_sources:
+            source_versions = session.scalars(select(RetrievalSourceVersion).where(
+                RetrievalSourceVersion.source_id.in_([source.id for source in retrieval_sources])
+            ).order_by(RetrievalSourceVersion.source_id, RetrievalSourceVersion.number.desc()))
+            for source_version in source_versions:
+                retrieval_source_versions.setdefault(source_version.source_id, []).append(source_version)
+        retrieval_queries = list(session.scalars(select(RetrievalQuery).where(
+            RetrievalQuery.project_id == project_id
+        ).order_by(RetrievalQuery.created.desc()).limit(25))) if manager else []
         return page(request, "project.html", project=project, tab=tab, manager=manager, datasets=datasets,
                     versions=versions, studies=studies, selections=selections, assignments=assignments, jobs=jobs,
                     members=members, people=people, evaluations=evaluations, prompt_test_jobs=prompt_test_jobs,
                     development_jobs=development_jobs, experiments=experiments, experiment_runs=experiment_runs,
-                    experiment_run_choices=experiment_run_choices)
+                    experiment_run_choices=experiment_run_choices, retrieval_sources=retrieval_sources,
+                    retrieval_source_versions=retrieval_source_versions,
+                    retrieval_queries=retrieval_queries,
+                    provider_policy=normalize_provider_policy(project.provider_policy),
+                    provider_policy_sha256=digest(normalize_provider_policy(project.provider_policy)),
+                    artifact_retention_days=project.artifact_retention_days,
+                    data_retention_days=project.data_retention_days,
+                    data_retention_expires_at=project.data_retention_expires_at)
+
+    @app.post("/p/{project_id}/privacy")
+    async def save_privacy_policy(project_id: str, request: Request,
+                                  session: Session = Depends(context)):
+        project = project_access(session, request, project_id, True)
+        form = await request.form()
+        applying_stored_redactions = form.get("action") == "apply_stored_redactions"
+        policy = normalize_provider_policy({
+            "allow_external_provider": (
+                normalize_provider_policy(project.provider_policy)["allow_external_provider"]
+                if applying_stored_redactions and "allow_external_provider" not in form
+                else form.get("allow_external_provider") == "on"
+            ),
+            "redaction_terms": (
+                normalize_provider_policy(project.provider_policy)["redaction_terms"]
+                if applying_stored_redactions and "redaction_terms" not in form
+                else str(form.get("redaction_terms", "")).splitlines()
+            ),
+        })
+        project.provider_policy = policy
+        audit(session, "project_provider_policy_saved", project_id, request.state.user.id,
+              allow_external_provider=policy["allow_external_provider"],
+              redaction_term_count=len(policy["redaction_terms"]),
+              provider_policy_sha256=digest(policy))
+        if applying_stored_redactions:
+            if str(form.get("confirm_project_name", "")) != project.name:
+                raise ValueError("Enter the exact project name to confirm stored-data redaction")
+            counts = redact_project_stored_data(session, project, policy["redaction_terms"])
+            audit(session, "project_stored_data_redacted", project_id, request.state.user.id,
+                  counts={key: value for key, value in counts.items() if key != "redacted_at"},
+                  redacted_at=counts["redacted_at"], policy_sha256=digest(policy))
+        return redirect(f"/p/{project_id}?tab=privacy")
+
+    @app.post("/p/{project_id}/retention")
+    async def save_artifact_retention(project_id: str, request: Request,
+                                      session: Session = Depends(context)):
+        project = project_access(session, request, project_id, True)
+        form = await request.form()
+        raw_days = str(form.get("artifact_retention_days", ""))
+        if raw_days and raw_days not in {"7", "30", "90", "365"}:
+            raise ValueError("Choose never, 7, 30, 90, or 365 days")
+        project.artifact_retention_days = int(raw_days) if raw_days else None
+        audit(session, "project_artifact_retention_saved", project_id, request.state.user.id,
+              retention_days=project.artifact_retention_days)
+        return redirect(f"/p/{project_id}?tab=privacy")
+
+    @app.post("/p/{project_id}/data-retention")
+    async def save_data_retention(project_id: str, request: Request,
+                                  session: Session = Depends(context)):
+        project = project_access(session, request, project_id, True)
+        form = await request.form()
+        raw_days = str(form.get("data_retention_days", ""))
+        if raw_days and raw_days not in {"30", "90", "180", "365", "730"}:
+            raise ValueError("Choose indefinite, 30, 90, 180, 365, or 730 days")
+        project.data_retention_days = int(raw_days) if raw_days else None
+        project.data_retention_expires_at = (
+            time.time() + project.data_retention_days * 86400
+            if project.data_retention_days is not None else None
+        )
+        audit(session, "project_data_retention_saved", project_id, request.state.user.id,
+              retention_days=project.data_retention_days,
+              expires_at=project.data_retention_expires_at)
+        return redirect(f"/p/{project_id}?tab=privacy")
+
+    @app.post("/p/{project_id}/delete")
+    async def delete_project(project_id: str, request: Request, session: Session = Depends(context)):
+        project = project_access(session, request, project_id, True)
+        form = await request.form()
+        if str(form.get("confirm_delete", "")) != "yes" or str(form.get("project_name", "")) != project.name:
+            raise ValueError("Confirm deletion by checking the box and entering the exact project name")
+        erase_project_data(session, project, request.state.user.id)
+        return redirect("/")
 
     @app.post("/p/{project_id}/experiments")
     async def new_experiment(project_id: str, request: Request, session: Session = Depends(context)):
@@ -359,6 +477,25 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         audit(session, "experiment_created", project_id, request.state.user.id,
               experiment_id=experiment.id, baseline_job_id=baseline.id)
         return redirect(f"/p/{project_id}?tab=experiments")
+
+    @app.post("/p/{project_id}/experiments/retrieval-comparison")
+    async def new_retrieval_comparison(project_id: str, request: Request,
+                                       session: Session = Depends(context)):
+        project_access(session, request, project_id, True)
+        form = await request.form()
+        study = scoped(session, Study, str(form["study_id"]), project_id)
+        target_selection = scoped(session, Selection, str(form["target_selection_id"]), project_id)
+        experiment, jobs = prepare_retrieval_comparison(
+            session, project_id, request.state.user.id, str(form.get("name", "")),
+            study, target_selection, str(form.get("source_version_id", "")),
+            str(form.get("query", "")), int(str(form.get("example_count", ""))),
+            provider_from(form),
+        )
+        audit(session, "phase6_retrieval_comparison_prepared", project_id,
+              request.state.user.id, experiment_id=experiment.id,
+              job_ids=[job.id for job in jobs],
+              retrieval_query_id=jobs[2].config["retrieval_provenance"]["query_id"])
+        return redirect(f"/p/{project_id}/experiments/{experiment.id}")
 
     @app.post("/p/{project_id}/experiments/{experiment_id}/runs")
     async def include_experiment_run(project_id: str, experiment_id: str, request: Request,
@@ -464,7 +601,28 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         if not version:
             raise HTTPException(404, "Dataset version not found")
         records = list(session.scalars(select(Record).where(Record.version_id == version_id).order_by(Record.position).offset(max(0, offset)).limit(50)))
-        return page(request, "records.html", project=project, records=records, version=version, offset=max(0, offset))
+        context_windows = {}
+        for record in records:
+            if record.parent_record_id:
+                context_windows[record.id] = structural_context_window(session, record.id)
+        return page(request, "records.html", project=project, records=records, version=version,
+                    offset=max(0, offset), context_windows=context_windows)
+
+    @app.post("/p/{project_id}/datasets/segment")
+    async def segment_dataset(project_id: str, request: Request,
+                              session: Session = Depends(context)):
+        project = project_access(session, request, project_id, True)
+        form = await request.form()
+        unit = str(form.get("unit", ""))
+        version_id = str(form.get("source_version_id", ""))
+        version = create_segmented_dataset_version(
+            session, project.id, version_id, unit=unit,
+        )
+        audit(session, "dataset_segmented", project_id, request.state.user.id,
+              source_version_id=version_id, segmented_version_id=version.id, unit=unit,
+              record_count=version.manifest["count"],
+              segmentation_sha256=version.manifest["segmentation_sha256"])
+        return redirect(f"/p/{project_id}?tab=data")
 
     @app.post("/p/{project_id}/selections")
     async def make_selection(project_id: str, request: Request, session: Session = Depends(context)):
@@ -566,6 +724,59 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
             config["pricing"] = {"input_per_million": float(form["input_price"]), "output_per_million": float(form["output_price"])}
         return settings(config)
 
+    @app.post("/p/{project_id}/retrieval-sources")
+    async def create_retrieval_source_version_page(project_id: str, request: Request,
+                                                    session: Session = Depends(context)):
+        project = project_access(session, request, project_id, True)
+        form = await request.form()
+        study = scoped(session, Study, str(form["study_id"]), project_id)
+        selection = scoped(session, Selection, str(form["selection_id"]), project_id)
+        source_id = str(form.get("source_id", "")) or None
+        if source_id:
+            scoped(session, RetrievalSource, source_id, project_id)
+        create_development_example_source_version(
+            session, project_id, study, selection, str(form["annotator_id"]),
+            source_name=str(form.get("name", "")), source_id=source_id,
+            actor_id=request.state.user.id,
+        )
+        return redirect(f"/p/{project.id}?tab=prompts#retrieval-sources")
+
+    @app.post("/p/{project_id}/retrieval-queries")
+    async def run_retrieval_query_page(project_id: str, request: Request,
+                                       session: Session = Depends(context)):
+        project_access(session, request, project_id, True)
+        form = await request.form()
+        source_version_id = str(form["source_version_id"])
+        pinned_ids = str(form.get("pinned_record_ids", "")).split()
+        event = retrieve_and_record(
+            session, project_id, source_version_id, str(form.get("query", "")),
+            target_selection_id=str(form["target_selection_id"]),
+            actor_id=request.state.user.id,
+            target_record_id=str(form.get("target_record_id", "")).strip() or None,
+            limit=int(str(form.get("limit", "5"))),
+            balance_field=str(form.get("balance_field", "")).strip() or None,
+            pinned_record_ids=pinned_ids,
+        )
+        return redirect(f"/p/{project_id}/retrieval-queries/{event.id}")
+
+    @app.get("/p/{project_id}/retrieval-queries/{query_id}")
+    async def retrieval_query_detail(project_id: str, query_id: str,
+                                     request: Request, session: Session = Depends(context)):
+        project = project_access(session, request, project_id, True)
+        event = scoped(session, RetrievalQuery, query_id, project_id)
+        source_version = session.scalar(
+            select(RetrievalSourceVersion)
+            .join(RetrievalSource, RetrievalSource.id == RetrievalSourceVersion.source_id)
+            .where(RetrievalSourceVersion.id == event.source_version_id,
+                   RetrievalSource.project_id == project_id)
+        )
+        if (not source_version or source_version.sha256 != event.source_version_sha256
+                or source_version.sha256 != digest(source_version.manifest)
+                or not verify_retrieval_query(event)):
+            raise ValueError("Retrieval query provenance failed its integrity check")
+        return page(request, "retrieval_query.html", project=project, event=event,
+                    source_version=source_version)
+
     @app.post("/p/{project_id}/prompt-test")
     async def prompt_test(project_id: str, request: Request, session: Session = Depends(context)):
         project = project_access(session, request, project_id, True)
@@ -666,12 +877,31 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
 
     @app.get("/p/{project_id}/jobs/{job_id}")
     async def job_page(project_id: str, job_id: str, request: Request, record_id: str | None = None,
+                       page_number: int = 1, page_size: int = 50,
                        session: Session = Depends(context)):
         project = project_access(session, request, project_id, True)
         job = scoped(session, Job, job_id, project_id)
-        items = list(session.scalars(select(Item).where(Item.job_id == job.id).order_by(Item.created)))
+        if page_number < 1 or page_size not in {25, 50, 100}:
+            raise HTTPException(400, "Choose a valid item page and page size (25, 50, or 100)")
+        item_query = select(Item).where(Item.job_id == job.id)
+        total_items = session.scalar(select(func.count(Item.id)).where(Item.job_id == job.id)) or 0
+        total_pages = max(1, (total_items + page_size - 1) // page_size)
+        page_number = min(page_number, total_pages)
+        items = list(session.scalars(
+            item_query.order_by(Item.created, Item.id)
+            .offset((page_number - 1) * page_size).limit(page_size)
+        ))
+        counts = dict(session.execute(
+            select(Item.status, func.count(Item.id)).where(Item.job_id == job.id).group_by(Item.status)
+        ).all())
+        selection = session.get(Selection, job.config.get("selection_id")) if job.kind == "annotation" else None
+        can_prepare_alternative = bool(selection and selection.purpose in {"development", "annotation"})
         return page(request, "job.html", project=project, job=job,
-                    items=items[:200], counts=dict(Counter(i.status for i in items)),
+                    items=items, counts=counts,
+                    total_items=total_items, completed_count=total_items - counts.get("pending", 0) - counts.get("inflight", 0),
+                    page_number=page_number, page_size=page_size, total_pages=total_pages,
+                    can_prepare_alternative=can_prepare_alternative,
+                    record_id=record_id,
                     prompt_inspection=prompt_test_inspection(session, job, record_id))
 
     @app.post("/p/{project_id}/jobs/{job_id}/action")
@@ -683,6 +913,14 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         action = str(form["action"])
         if job.kind not in {"annotation", "drafting", "connection", "export"}:
             raise ValueError("Invalid job type")
+        if action == "start" and job.kind in {"annotation", "drafting", "connection"}:
+            current_policy = normalize_provider_policy(project.provider_policy)
+            frozen_policy = normalize_provider_policy(job.config.get("provider_policy", {}))
+            if not current_policy["allow_external_provider"]:
+                raise ValueError("External provider submission is disabled by project privacy policy")
+            if (digest(current_policy) != digest(frozen_policy)
+                    or job.config.get("provider_policy_sha256", digest(frozen_policy)) != digest(frozen_policy)):
+                raise ValueError("Project provider policy changed; prepare this request again")
         if action == "start" and job.status == "preview":
             job.status = "queued"
         elif action == "pause" and job.status in {"queued", "running"}:
@@ -702,6 +940,21 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
             raise ValueError("Action is not valid for this job state")
         audit(session, "job_" + action, project_id, request.state.user.id, job_id=job.id)
         return redirect(f"/p/{project_id}/jobs/{job_id}")
+
+    @app.post("/p/{project_id}/jobs/{job_id}/alternative-model")
+    async def alternative_model_run(project_id: str, job_id: str, request: Request,
+                                    session: Session = Depends(context)):
+        project_access(session, request, project_id, True)
+        source_job = scoped(session, Job, job_id, project_id)
+        if source_job.kind != "annotation":
+            raise ValueError("Alternative-model runs can only be prepared from annotation jobs")
+        form = await request.form()
+        if bool(form.get("input_price")) != bool(form.get("output_price")):
+            raise ValueError("Enter both alternative-model token prices or leave both blank")
+        alternative = plan_alternative_model_run(
+            session, source_job, provider_from(form), request.state.user.id,
+        )
+        return redirect(f"/p/{project_id}/jobs/{alternative.id}")
 
     @app.get("/p/{project_id}/items/{item_id}")
     async def item_page(project_id: str, item_id: str, request: Request, session: Session = Depends(context)):
@@ -785,9 +1038,12 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
 
     @app.get("/p/{project_id}/evaluations/{evaluation_id}/records/{record_id}")
     async def evaluation_record(project_id: str, evaluation_id: str, record_id: str,
-                                request: Request, session: Session = Depends(context)):
+                                request: Request, job_id: str | None = None,
+                                session: Session = Depends(context)):
         project = project_access(session, request, project_id, True)
-        inspection = evaluation_record_inspection(session, project_id, evaluation_id, record_id)
+        inspection = evaluation_record_inspection(
+            session, project_id, evaluation_id, record_id, run_job_id=job_id,
+        )
         return page(request, "evaluation_record.html", project=project, **inspection)
 
     @app.get("/p/{project_id}/evaluations/{evaluation_id}/methods-report")
@@ -900,20 +1156,59 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         form = await request.form()
         study = scoped(session, Study, str(form["study_id"]), project_id)
         prediction_job = scoped(session, Job, str(form["job_id"]), project_id) if form.get("job_id") else None
-        job = plan_export(session, project_id, study, str(form["source"]), str(form.get("user_id", "")) or None, prediction_job)
+        privacy_options = None
+        if form.get("privacy_options_submitted") == "yes":
+            privacy_options = {
+                key: form.get(key) == "on"
+                for key in (
+                    "include_source_text", "include_metadata", "include_identifiers",
+                    "include_free_text_values", "include_prompt_content",
+                    "include_provider_provenance",
+                )
+            }
+        job = plan_export(
+            session, project_id, study, str(form["source"]),
+            str(form.get("user_id", "")) or None, prediction_job,
+            privacy_options=privacy_options,
+        )
         audit(session, "export_requested", project_id, request.state.user.id, job_id=job.id)
         return redirect(f"/p/{project_id}/jobs/{job.id}")
 
     @app.get("/p/{project_id}/exports/{job_id}/{filename}")
     async def download(project_id: str, job_id: str, filename: str, request: Request, session: Session = Depends(context)):
-        project_access(session, request, project_id, True)
+        project = project_access(session, request, project_id, True)
         job = scoped(session, Job, job_id, project_id)
-        if job.kind != "export" or job.status != "completed" or filename not in {"annotations.csv", "annotations.jsonl", "research-package.zip"}:
+        if job.kind != "export" or job.status != "completed" or filename not in {"annotations.csv", "annotations.jsonl", "methods-report.md", "research-package.zip"}:
             raise HTTPException(404, "Export not available")
-        path = artifact_root() / job.id / filename
+        if export_artifacts_expired(project, job):
+            raise HTTPException(404, "Export has expired under the project retention policy")
+        try:
+            path = export_artifact_folder(job.id) / filename
+        except ValueError as exc:
+            raise HTTPException(404, "Export artifact path is invalid") from exc
         if not path.is_file():
             raise HTTPException(404, "Artifact missing from storage")
         return FileResponse(path, filename=filename)
+
+    @app.post("/p/{project_id}/exports/{job_id}/delete-artifacts")
+    async def delete_export_artifacts(project_id: str, job_id: str, request: Request,
+                                      session: Session = Depends(context)):
+        project_access(session, request, project_id, True)
+        job = scoped(session, Job, job_id, project_id)
+        if job.kind != "export" or job.status != "completed":
+            raise HTTPException(404, "Completed export not found")
+        form = await request.form()
+        if str(form.get("confirm_delete", "")) != "yes":
+            raise ValueError("Confirm deletion of this export's generated files")
+
+        try:
+            remove_export_artifact_folder(job.id)
+        except ValueError as exc:
+            raise HTTPException(404, "Export artifact path is invalid") from exc
+        job.result = {**job.result, "artifacts_deleted_at": time.time()}
+        audit(session, "export_artifacts_deleted", project_id, request.state.user.id,
+              job_id=job.id)
+        return redirect(f"/p/{project_id}/jobs/{job.id}")
 
     @app.get("/settings")
     async def connection_page(request: Request, session: Session = Depends(context)):
@@ -927,10 +1222,14 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
             raise HTTPException(403, "Administrator permission required")
         form = await request.form()
         project_id = str(form["project_id"])
-        project_access(session, request, project_id, True)
+        project = project_access(session, request, project_id, True)
+        policy = normalize_provider_policy(project.provider_policy)
+        if not policy["allow_external_provider"]:
+            raise ValueError("External provider submission is disabled by project privacy policy")
         job = Job(project_id=project_id, kind="connection", config={"provider": provider_from(form), "request": {
             "system": "Return the requested JSON object.", "user": "Return ok=true.",
-            "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": False}}})
+            "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": False}},
+            "provider_policy": policy, "provider_policy_sha256": digest(policy)})
         session.add(job)
         session.flush()
         session.add(Item(job_id=job.id, record_id=None))

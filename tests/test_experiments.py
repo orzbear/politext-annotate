@@ -38,7 +38,9 @@ from political_annotator.services import (
 def test_schema_v1_upgrades_to_experiments_without_changing_existing_rows(tmp_path):
     engine, factory = database(f"sqlite:///{tmp_path / 'schema-v1.db'}")
     legacy_tables = [table for table in Base.metadata.sorted_tables
-                     if table.name not in {"experiments", "experiment_runs", "attempts"}]
+                     if table.name not in {"experiments", "experiment_runs", "attempts",
+                                           "retrieval_sources", "retrieval_source_versions",
+                                           "retrieval_queries"}]
     Base.metadata.create_all(engine, tables=legacy_tables)
     with engine.begin() as connection:
         connection.exec_driver_sql(
@@ -58,10 +60,15 @@ def test_schema_v1_upgrades_to_experiments_without_changing_existing_rows(tmp_pa
     migrate(engine)
     migrate(engine)
 
-    assert {"experiments", "experiment_runs", "adjudications", "adjudication_revisions"} <= set(inspect(engine).get_table_names())
+    assert {"experiments", "experiment_runs", "adjudications", "adjudication_revisions",
+            "retrieval_sources", "retrieval_source_versions", "retrieval_queries"} <= set(inspect(engine).get_table_names())
     assert "completed_at" in {column["name"] for column in inspect(engine).get_columns("attempts")}
+    assert {"parent_record_id", "segment_index", "start_offset", "end_offset",
+            "segmentation_sha256"} <= {
+        column["name"] for column in inspect(engine).get_columns("records")
+    }
     with factory() as session:
-        assert set(session.scalars(select(Migration.version))) == {1, 2, 3, 4}
+        assert set(session.scalars(select(Migration.version))) == {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
         project = session.get(Project, project_id)
         assert project and project.name == "Legacy project"
 
@@ -207,8 +214,20 @@ def test_experiment_groups_only_runs_from_its_frozen_development_sample(tmp_path
         assert comparison_report.report["runs"][2]["invalid_output_rate"] == pytest.approx(0.5)
         assert comparison_report.report["runs"][2]["missing_output_rate"] == 0
         assert comparison_report.report["differences_from_baseline"][0]["changed_request_hash_count"] == 2
+        robustness_pairs = comparison_report.report["robustness"]["pairs"]
+        assert len(robustness_pairs) == 3
+        baseline_repeat = next(pair for pair in robustness_pairs
+                               if {pair["left_job_id"], pair["right_job_id"]} == {baseline_id, repeated_id})
+        assert baseline_repeat["same_codebook"] is True
+        assert baseline_repeat["jointly_valid_count"] == 1
+        assert baseline_repeat["label_stability_by_field"]["label"]["agreement_rate"] == 0
+        assert baseline_repeat["status_agreement_count"] == 1
         assert codebook_report.report["label_metrics_comparable"] is False
         assert codebook_report.report["runs"][1]["metrics"] is None
+        codebook_pair = codebook_report.report["robustness"]["pairs"][0]
+        assert codebook_pair["same_codebook"] is False
+        assert codebook_pair["label_stability_by_field"] == {}
+        assert "hashes differ" in codebook_pair["label_stability_note"]
 
 
 def test_heldout_evaluation_is_frozen_flagged_and_requires_fresh_sample_after_tuning(tmp_path):

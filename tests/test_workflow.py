@@ -18,6 +18,7 @@ from political_annotator.app import create_app
 from political_annotator.db import (
     Assignment,
     Attempt,
+    Audit,
     Dataset,
     DatasetVersion,
     Evaluation,
@@ -87,6 +88,13 @@ def test_complete_csv_to_ai_evaluation_and_export_workflow(tmp_path, monkeypatch
         created = client.post("/projects", data={"csrf": token, "name": "Workflow test", "preset": "blank"}, follow_redirects=False)
         assert created.status_code == 303
         project_id = created.headers["location"].split("/")[-1]
+        with factory.begin() as session:
+            project = session.get(Project, project_id)
+            assert project
+            project.provider_policy = {
+                "allow_external_provider": True,
+                "redaction_terms": ["private-test-term-not-in-corpus"],
+            }
 
         assert client.get(f"/p/{project_id}?tab=study").status_code == 200
         assert client.get(f"/p/{project_id}?tab=prompts").status_code == 200
@@ -142,6 +150,9 @@ def test_complete_csv_to_ai_evaluation_and_export_workflow(tmp_path, monkeypatch
             config["fields"].append({
                 "key": "note", "label": "Conditional note", "type": "short_text", "required": False,
                 "visible_when": {"field": "label", "equals": "category_a"},
+            })
+            config["fields"].append({
+                "key": "quote", "label": "Private quote", "type": "long_text", "required": False,
             })
             config["example_ids"] = [development.record_ids[0]]
             config["examples"] = []
@@ -432,7 +443,9 @@ def test_complete_csv_to_ai_evaluation_and_export_workflow(tmp_path, monkeypatch
             assert "We support public transport." in job.config["preview"]["user"]
 
         def fake_generate(_config, _request):
-            return {"complete": True, "values": {"label": "category_b"}}
+            return {"complete": True, "values": {
+                "label": "category_b", "note": None, "quote": "Distinctive private quotation",
+            }}
 
         with factory() as session:
             item_count = len(list(session.scalars(select(Item).where(Item.job_id == run_id))))
@@ -462,33 +475,123 @@ def test_complete_csv_to_ai_evaluation_and_export_workflow(tmp_path, monkeypatch
         assert tick(factory, fake_generate)
         with factory() as session:
             export_job = session.get(Job, export_id)
-            assert export_job and export_job.status == "completed"
+            assert export_job and export_job.status == "completed", export_job.result if export_job else None
+        methods_download = client.get(f"/p/{project_id}/exports/{export_id}/methods-report.md")
+        assert methods_download.status_code == 200
+        assert methods_download.text.startswith("# Methods report")
         download = client.get(f"/p/{project_id}/exports/{export_id}/research-package.zip")
         assert download.status_code == 200
         assert download.content[:2] == b"PK"
         with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
             names = set(archive.namelist())
-            assert names == {"annotations.csv", "annotations.jsonl", "study.json", "provenance.json", "manifest.json"}
+            assert names == {"annotations.csv", "annotations.jsonl", "study.json", "provenance.json", "methods-report.md", "manifest.json"}
             manifest = json.loads(archive.read("manifest.json"))
             provenance = json.loads(archive.read("provenance.json"))
             exported_study = json.loads(archive.read("study.json"))
-            assert exported_study == study.config
+            assert exported_study == {key: value for key, value in study.config.items() if key != "examples"}
+            assert "examples" not in provenance["run"]["study"]
+            assert "preview" not in provenance["run"]
+            assert "rendered_context" not in provenance["run"].get("retrieval_provenance", {})
+            assert "selected_items" not in provenance["run"].get("retrieval_provenance", {})
+            assert "provider_policy" not in provenance["run"]
+            assert provenance["run"]["provider_policy_summary"]["redaction_term_count"] == 1
+            assert provenance["run"]["provider"]["model"] == "test-model"
+            assert manifest["privacy_options"] == {
+                "include_source_text": True, "include_metadata": True,
+                "include_identifiers": True, "include_free_text_values": True,
+                "include_prompt_content": True, "include_provider_provenance": True,
+            }
+            assert "private-test-term-not-in-corpus" not in json.dumps(provenance)
             assert exported_study["fields"][1]["visible_when"] == {"field": "label", "equals": "category_a"}
             assert exported_study["fields"][1]["measurement_level"] == "text"
             assert manifest["count"] == len(provenance["entries"]) == 2
             assert manifest["source"] == "ai"
+            assert manifest["format_version"] == 3
             assert manifest["study_sha256"] == study.sha256
             assert manifest["snapshot_sha256"] == digest(provenance)
+            methods_report = archive.read("methods-report.md").decode("utf-8")
+            assert "## Corpus and annotation unit" in methods_report
+            assert "## Sampling and exported label set" in methods_report
+            assert "## Codebook" in methods_report
+            assert "## Prompt and model" in methods_report
+            assert "## Retrieval" in methods_report
+            assert "## Validation" in methods_report
+            assert "## Final label source" in methods_report
+            assert "literal message redactions: 1" in methods_report
+            assert "test-model" in methods_report
+            assert "private-test-term-not-in-corpus" not in methods_report
+            assert hashlib.sha256(methods_report.encode("utf-8")).hexdigest() == provenance["methods_report_sha256"]
             for filename, expected_hash in manifest["sha256"].items():
                 assert filename in names
                 assert hashlib.sha256(archive.read(filename)).hexdigest() == expected_hash
             exported_rows = [json.loads(line) for line in archive.read("annotations.jsonl").decode().splitlines()]
+            assert all(row["text"] not in methods_report for row in exported_rows)
             expected_provenance = {entry["record_id"]: entry for entry in provenance["entries"]}
             assert len(exported_rows) == manifest["count"]
+            assert "Distinctive private quotation" in archive.read("annotations.jsonl").decode()
             for row in exported_rows:
-                entry = expected_provenance[row["record_id"]]
-                assert row["provenance"] == entry
-                assert row["label_version"] == entry["item_id"]
-                assert row["text_sha256"]
+                assert row["provenance"] == expected_provenance[row["record_id"]]
+                assert row["label_version"] == row["provenance"]["item_id"]
+                assert row["text_sha256"] and row["metadata"]
+                assert row["values"]["quote"] == "Distinctive private quotation"
+                assert row["text"]
             assert len(provenance["evaluations"]) == 1
+
+        artifact_dir = tmp_path / "artifacts" / export_id
+        assert artifact_dir.is_dir()
+        unconfirmed = client.post(
+            f"/p/{project_id}/exports/{export_id}/delete-artifacts",
+            data={"csrf": token}, follow_redirects=False,
+        )
+        assert unconfirmed.status_code == 400
+        assert artifact_dir.is_dir()
+        deleted = client.post(
+            f"/p/{project_id}/exports/{export_id}/delete-artifacts",
+            data={"csrf": token, "confirm_delete": "yes"}, follow_redirects=False,
+        )
+        assert deleted.status_code == 303
+        assert not artifact_dir.exists()
+        assert client.get(f"/p/{project_id}/exports/{export_id}/research-package.zip").status_code == 404
+
+        post(f"/p/{project_id}/exports", [
+            ("study_id", study.id), ("source", "ai"), ("job_id", run_id),
+            ("privacy_options_submitted", "yes"),
+        ])
+        with factory() as session:
+            filtered_export = session.scalar(select(Job).where(
+                Job.project_id == project_id, Job.kind == "export",
+            ).order_by(Job.created.desc()))
+            assert filtered_export and filtered_export.id != export_id
+            filtered_id = filtered_export.id
+        assert tick(factory, fake_generate)
+        filtered_download = client.get(f"/p/{project_id}/exports/{filtered_id}/research-package.zip")
+        assert filtered_download.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(filtered_download.content)) as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+            provenance = json.loads(archive.read("provenance.json"))
+            study_snapshot = json.loads(archive.read("study.json"))
+            rows = [json.loads(line) for line in archive.read("annotations.jsonl").decode().splitlines()]
+            methods_report = archive.read("methods-report.md").decode("utf-8")
+            assert all(not options for options in manifest["privacy_options"].values())
+            assert provenance["entries"] == [] and provenance["run_job_id"] is None
+            assert "record_ids" not in provenance["run"]
+            assert "provider" not in provenance["run"]
+            assert "system_prompt" not in study_snapshot and "question" not in study_snapshot
+            assert "Distinctive private quotation" not in archive.read("annotations.jsonl").decode()
+            assert "test-model" not in methods_report and "Frozen system prompt template" not in methods_report
+            for row in rows:
+                assert not ({"record_id", "external_id", "text_sha256", "label_version",
+                             "text", "metadata", "provenance"} & set(row))
+                assert row["values"]["quote"] is None
+            for filename, expected_hash in manifest["sha256"].items():
+                assert hashlib.sha256(archive.read(filename)).hexdigest() == expected_hash
+
+        with factory() as session:
+            retained_job = session.get(Job, export_id)
+            deletion_event = session.scalar(select(Audit).where(
+                Audit.project_id == project_id, Audit.action == "export_artifacts_deleted",
+            ))
+            assert retained_job and retained_job.status == "completed"
+            assert retained_job.result["artifacts_deleted_at"]
+            assert deletion_event and deletion_event.detail == {"job_id": export_id}
 
