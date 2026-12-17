@@ -1,5 +1,7 @@
 # Next steps, gaps, and solution options
 
+The researcher guide and current final beta rehearsal checklist are [USER_GUIDE.md](USER_GUIDE.md) and [FINAL_BETA_REHEARSAL.md](FINAL_BETA_REHEARSAL.md). The private unlabelled 1,000-record import file has been prepared under ignored `data/`; automated import/configuration, PostgreSQL workflow, container health, and synthetic database/artifact backup-restore checks pass. The owner still needs an interactive smoke check against their real workspace. Do not treat the sample as a model evaluation set.
+
 The product direction is now defined in [PRODUCT_PLAN.md](PRODUCT_PLAN.md). Phase 1 deployment and test foundation work is complete for private development. Use [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md) as the authoritative execution order and phase gate; remaining gaps below are scheduled by its later phases.
 
 ## Next implementation phase
@@ -33,7 +35,7 @@ Add a validated setup-only import that excludes corpus data, labels, sessions, a
 - Add real provider usage/cost records with pricing timestamps and currency.
 - Add search and filtering for large datasets, assignments, and audit events; job progress and run-item pagination are implemented.
 - Review whether additional per-entity retention controls are needed; stored-data literal redaction is available for metadata, prompts, provider history, and retrieval events. Whole-project automatic retention expires all linked project rows and job artifacts; per-entity lifetimes are not configurable, and database/artifact backups remain separate copies.
-- Run and record an isolated PostgreSQL plus artifact-volume backup/restore drill using the procedures in [OPERATIONS.md](OPERATIONS.md); the current document is a runbook, not operational verification.
+- The synthetic PostgreSQL plus artifact-volume backup/restore drill passed on 2026-12-17. The owner still needs to confirm their real workspace's login, expected projects and export integrity; encrypted off-host backups and recovery timing remain deployment decisions/checks.
 - Release preparation: the owner chose private/unlicensed status for now; the versioning policy and changelog are documented. Before any public release, verify hosting visibility, refresh and review the dependency lock/notices, clear data rights, complete a fully isolated fresh-checkout install, and inspect the exact archive from a reviewed release commit. See [RELEASE_POLICY.md](RELEASE_POLICY.md) and [RELEASE_REVIEW.md](RELEASE_REVIEW.md).
 
 ## Design principle

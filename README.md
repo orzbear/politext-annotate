@@ -6,11 +6,15 @@ Read [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) before extending or deployin
 
 See [ACCEPTANCE_TESTING.md](ACCEPTANCE_TESTING.md) for the real-user workflow test and [NEXT_STEPS.md](NEXT_STEPS.md) for prioritized gaps and solution options.
 
-See [OPERATIONS.md](OPERATIONS.md) for deployment boundaries, backup/restore commands, and incident handling. The restore procedure is a runbook; it has not yet passed an isolated restore drill.
+Use [USER_GUIDE.md](USER_GUIDE.md) for the researcher workflow from launch through export. [FINAL_BETA_REHEARSAL.md](FINAL_BETA_REHEARSAL.md) contains the staged 1,000-record private Hansard rehearsal, acceptance criteria, and current evidence status. The Hansard preparation helper writes only to ignored `data/`; its output is private and is not an accuracy benchmark.
+
+See [OPERATIONS.md](OPERATIONS.md) for deployment boundaries, backup/restore commands, and incident handling. A synthetic isolated PostgreSQL/artifact-volume restore drill passed; it does not verify a real workspace restore or encrypted off-host backups.
 
 The product direction is documented in [PRODUCT_PLAN.md](PRODUCT_PLAN.md). Every implementation phase has entry criteria, exit gates, and evidence requirements in [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md).
 
 For Codex sessions, copy the short prompt in [CODEX_PROMPT.md](CODEX_PROMPT.md) to start the next checklist item or request a scoped review.
+
+On Windows, open `launcher.pyw` to start the guided local setup window. Choose **Set up and open** for a new workspace or select **I already have an administrator account** and choose **Start and open** for an existing one. The launcher generates the required local secrets, creates an administrator, starts the Compose services, waits for the health check, then opens the browser automatically. Existing-account mode hides password fields. Choose **Create another administrator account** to add an admin without replacing existing users. The launcher also shows whether an OpenAI or Gemini key is configured and explains that AI annotation needs one. Docker Desktop and Python 3.12 must already be installed. The launcher source is not yet packaged as a standalone executable.
 
 The application is independent of the Australian Hansard repository. Hansard, campaign messages, interview transcripts, news, manifestos, and other prepared text datasets use the same `text` plus optional metadata contract.
 

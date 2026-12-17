@@ -81,7 +81,7 @@ docker compose ps
 docker compose logs --since 10m web worker db
 ```
 
-Confirm health, login, expected projects and latest completed exports, and download/check a known research package. Verify its ZIP manifest checksums. Confirm that worker queues and artifact paths match the restored database. Record restore duration and any missing files. This procedure is a runbook, not evidence that a restore drill has passed; record a successful isolated drill before relying on it.
+Confirm health, login, expected projects and latest completed exports, and download/check a known research package. Verify its ZIP manifest checksums. Confirm that worker queues and artifact paths match the restored database. Record restore duration and any missing files. A disposable synthetic PostgreSQL 16 and artifact-volume restore drill passed on 2026-12-17; this verifies the mechanics only. It does not verify restoration of the user's real deployment or encrypted off-host backups.
 
 ## Incident and recovery notes
 
@@ -93,4 +93,4 @@ Confirm health, login, expected projects and latest completed exports, and downl
 
 ## Verification status
 
-The repository CI builds the image, validates Compose, runs tests with PostgreSQL 16 and Chromium, and runs Ruff and compilation. Local evidence now includes the full suite against disposable PostgreSQL 16 and a v9-to-v10 migration check confirming that legacy projects retain indefinite data-retention settings. This checkout has not established a production HTTPS deployment, container restart recovery, encrypted off-host backups, or a restore drill. Those remain deployment acceptance tasks in [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md).
+The repository CI builds the image, validates Compose, runs tests with PostgreSQL 16 and Chromium, and runs Ruff and compilation. Local evidence includes the full synthetic workflow against disposable PostgreSQL 16, a v9-to-v10 migration check, and a synthetic database/artifact restore drill. This checkout has not established a production HTTPS deployment, container restart recovery, encrypted off-host backups, or a restore of the user's real workspace. Those remain deployment acceptance tasks in [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md).

@@ -640,6 +640,18 @@ def create_app(factory=None, secret: str | None = None) -> FastAPI:
         audit(session, "study_draft_saved", project_id, request.state.user.id)
         return redirect(f"/p/{project_id}?tab=study")
 
+    @app.post("/p/{project_id}/study/template")
+    async def apply_study_template(project_id: str, request: Request, session: Session = Depends(context)):
+        project = project_access(session, request, project_id, True)
+        form = await request.form()
+        if str(form.get("confirm", "")) != "yes":
+            raise ValueError("Confirm that you want to replace the current editable draft")
+        config = starter_config(str(form.get("template", "")))
+        save_draft(session, project, config, int(str(form["revision"])))
+        audit(session, "study_template_applied", project_id, request.state.user.id,
+              template=str(form.get("template", "")))
+        return redirect(f"/p/{project_id}?tab=study")
+
     @app.post("/p/{project_id}/prompts")
     async def edit_prompts(project_id: str, request: Request, session: Session = Depends(context)):
         project = project_access(session, request, project_id, True)

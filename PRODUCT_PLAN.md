@@ -3,9 +3,26 @@
 ## Status
 
 - **Planning status:** Approved direction for implementation planning
-- **Current product state:** MVP with text import, versioned studies, human annotation, AI runs, evaluation, and reproducible exports
+- **Current product state:** Private-development research MVP. Phases 0–7 are complete for their documented acceptance scope; several broader goals below remain planned or partially implemented, and the product is not a public release. See [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) and [RELEASE_REVIEW.md](RELEASE_REVIEW.md).
 - **Scope:** Text-based LLM annotation research
 - **Execution gate:** [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md)
+
+### Implementation alignment
+
+The workflow and product areas below describe the intended product. They do not imply that every capability is already shipped. Current implementation boundaries are:
+
+| Product area | Available in the current private-development MVP | Planned or limited |
+|---|---|---|
+| Corpus workspace | CSV/JSONL/TXT import, immutable dataset versions, seeded development/held-out selections, paragraph/sentence segmentation, and parent/offset inspection. | General filtering and researcher-defined segmentation units are not complete. Sentence splitting is heuristic and requires review. |
+| Codebook Studio | Versioned and hashed studies; field and choice guidance; conditional fields; comparison; editable AI drafting proposals. | Large reusable codebook libraries are deferred. AI proposals never publish automatically. |
+| Prompt Studio | Modular prompt sections, exact request inspection, development-sample tests, request hashes, and held-out/duplicate-text protections. | General document-context configuration is not available. Context windows can be inspected but are not automatically added to ordinary prompts. Final held-out validation has safeguards, but lacks a separate explicit, immutable final-validation workflow. |
+| Knowledge and retrieval | Frozen labelled-development-example sources, lexical and caller-embedded semantic/hybrid ranking, leakage checks, and controlled no-example/fixed/retrieved comparisons. | Manuals, project documents, and external reference collections are not retrieval sources. Embeddings are caller supplied. Real-corpus retrieval quality has not been validated. |
+| Experiment Lab | Frozen same-sample run comparisons, compatible-reference metrics, robustness summaries, and explicit preview/start boundaries. | Repetitions are prepared as separate runs; cost estimates need usage and researcher-supplied pricing. |
+| Evaluation and error analysis | Human/AI evaluations, confusion-matrix inspection, frozen revision views, disagreement/adjudication, and pairwise team agreement. | Pairwise means are not a chance-adjusted multi-rater coefficient. Confirmatory validation still needs a fresh locked holdout and double-coded references. |
+| Production runs and recovery | Durable worker jobs, progress and pagination, retries and ambiguous-outcome handling, plus explicit same-provider alternative-model previews. | This is not production deployment acceptance. HTTPS hosting, restart recovery, and backup/restore drills remain unverified. |
+| Reports and exports | Methods reports, selected frozen provenance, privacy choices, and checksummed ZIP packages. | Experiment-group records and raw retrieval-query/context records are not packaged as complete export entities. Review user-authored material before sharing. |
+
+Keep the wider product goals below as roadmap requirements. Before calling one complete, require the implementation, tests, provenance, documentation, and acceptance evidence described in the scope decision rule.
 
 ## 1. Product position
 

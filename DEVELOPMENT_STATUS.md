@@ -2,6 +2,10 @@
 
 This document is the starting point for the next developer or coding agent. Read it before extending the application.
 
+## Current final beta rehearsal
+
+The end-user workflow is documented in [USER_GUIDE.md](USER_GUIDE.md), and the staged private 1,000-record Hansard rehearsal is in [FINAL_BETA_REHEARSAL.md](FINAL_BETA_REHEARSAL.md). A deterministic helper prepared an unlabelled sample under ignored `data/`. An opt-in Chromium workflow imported all 1,000 records into isolated SQLite, configured representative policy/hostility studies, previewed a prompt, and confirmed held-out blocking; no live-provider request or active-workspace database change occurred. The current full suite passes (110 passed, 2 skipped: optional PostgreSQL and opt-in real-text browser acceptance; both were run separately with passing results). Disposable PostgreSQL workflow/migration, container health, and synthetic DB/artifact restore checks also pass. This workflow sample cannot support accuracy claims.
+
 ## What this repository is
 
 `political-text-annotator` is intended to be a standalone, corpus-neutral application for social-science text research. It is deliberately separate from the parent Hansard application.
@@ -63,6 +67,7 @@ These are real follow-up tasks, not optional polish.
 ### Repository and release
 
 - Git is already initialised locally. Public distribution remains a separate release decision.
+- A Windows Tkinter launcher now guides local Compose setup, administrator creation, optional provider-key settings, sample-project loading, start/open/stop actions, and reuse of existing volumes. Existing-account mode hides password fields; a separate option creates another administrator. The window reports whether an OpenAI or Gemini key is configured. Setup and existing-workspace start automatically open the browser after health succeeds. It requires Python 3.12 in addition to Docker Desktop and is not yet packaged as a standalone executable. Docker engine recovery, port selection, account-recovery flows, and automated GUI acceptance need further validation.
 - The owner has chosen to keep the repository private and unlicensed for now. No license file or SPDX license metadata is present; do not redistribute or publish it. See [RELEASE_POLICY.md](RELEASE_POLICY.md) and [RELEASE_REVIEW.md](RELEASE_REVIEW.md).
 - A pre-1.0 versioning policy and initial unreleased [CHANGELOG.md](CHANGELOG.md) are documented; `pyproject.toml` remains at `0.1.0`, with no release tags.
 - `requirements.lock` is stale against the active environment (21 version mismatches and one missing pinned build dependency); refresh it and review exact-version licenses/notices before release.
@@ -70,8 +75,8 @@ These are real follow-up tasks, not optional polish.
 
 ### Deployment
 
-- Docker image build, PostgreSQL 16 startup and health, explicit schema initialization, and a local PostgreSQL 16 end-to-end research workflow have been verified historically. Migration v10 PostgreSQL execution, container restart recovery, and backup restore remain untested in this task.
-- [OPERATIONS.md](OPERATIONS.md) documents Compose setup, HTTPS proxy/access boundaries, secure cookie configuration, and PostgreSQL/artifact backup and restore procedures; the restore drill is not yet verified.
+- Docker image build, PostgreSQL 16 startup and health, explicit schema initialization, end-to-end research workflow, v9-to-v10 migration, and a synthetic PostgreSQL/artifact-volume restore drill have been verified.
+- [OPERATIONS.md](OPERATIONS.md) documents Compose setup, HTTPS proxy/access boundaries, secure cookie configuration, and PostgreSQL/artifact backup and restore procedures. Real-workspace restore, container restart recovery, production HTTPS, encrypted off-host backups, and recovery timing remain unverified.
 - Decide whether the worker needs a process supervisor, container health checks, and resource limits for large datasets.
 - Test startup, restart, migration, and backup recovery against a clean PostgreSQL database.
 
@@ -93,7 +98,7 @@ These are real follow-up tasks, not optional polish.
 - Add cost tracking from actual provider usage, with provider-specific pricing timestamps and currency handling.
 - Add provider capability discovery or compatibility warnings before allowing unsupported generation settings.
 - Add per-entity retention where researchers need different lifetimes. Whole-project retention/erasure exists; database/artifact backups are unaffected.
-- Deployment and recovery boundaries are documented in [OPERATIONS.md](OPERATIONS.md), including HTTPS proxy settings, explicit migrations, paired PostgreSQL/artifact backups, restore commands, and unverified operational acceptance tasks. A real isolated restore drill is still required.
+- Deployment and recovery boundaries are documented in [OPERATIONS.md](OPERATIONS.md), including HTTPS proxy settings, explicit migrations, paired PostgreSQL/artifact backups, restore commands, and unverified operational acceptance tasks. A synthetic isolated restore drill passed; real-workspace restore and production operations remain unverified.
 
 ### AI-assisted codebook drafting
 

@@ -22,6 +22,8 @@ def main() -> None:
     user = commands.add_parser("create-user", help="Create an account; prompts securely for password")
     user.add_argument("username")
     user.add_argument("--admin", action="store_true")
+    user.add_argument("--password-stdin", action="store_true",
+                      help="Read the password and confirmation from standard input")
     reset = commands.add_parser("reset-password")
     reset.add_argument("username")
     worker = commands.add_parser("worker")
@@ -34,8 +36,17 @@ def main() -> None:
         migrate(engine)
         print("Database schema initialized. Create your administrator with pta create-user owner --admin.")
     elif args.command in {"create-user", "reset-password"}:
-        password = getpass.getpass("Password (12+ characters): ")
-        if getpass.getpass("Repeat password: ") != password:
+        if args.password_stdin:
+            import sys
+
+            password = sys.stdin.readline().rstrip("\r\n")
+            confirmation = sys.stdin.readline().rstrip("\r\n")
+        else:
+            password = getpass.getpass("Password (12+ characters): ")
+            confirmation = getpass.getpass("Repeat password: ")
+        if len(password) < 12:
+            parser.error("Password must have at least 12 characters")
+        if confirmation != password:
             parser.error("Passwords differ")
         with factory.begin() as session:
             name = args.username.strip().lower()
@@ -66,6 +77,10 @@ def main() -> None:
             owner = session.scalar(select(User).where(User.username == args.owner.lower()))
             if not owner:
                 parser.error("Create the owner account first")
+            if session.scalar(select(Project).where(Project.owner_id == owner.id,
+                                                    Project.name == "Synthetic council speeches")):
+                print("Sample projects are already loaded.")
+                return
             for name, texts in [
                 ("Synthetic council speeches", ["We should increase the frequency of local buses.", "Thank you for joining the meeting.", "The proposed budget prioritises affordable housing.", "I congratulate the school choir on its performance.", "Water conservation needs a long-term investment plan.", "The council must publish its spending decisions."]),
                 ("Synthetic campaign messages", ["Our campaign proposes more cycling paths.", "Meet our volunteers this Saturday.", "We support a transparent planning process.", "Thank you to everyone who attended.", "Local schools need better access to libraries.", "Today we celebrate our community festival."])

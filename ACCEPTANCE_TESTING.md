@@ -2,6 +2,8 @@
 
 This document records what is currently tested as a real researcher workflow and what is not yet a production guarantee.
 
+The end-user steps are documented in [USER_GUIDE.md](USER_GUIDE.md). The staged private 1,000-record Hansard workflow and its evidence gates are in [FINAL_BETA_REHEARSAL.md](FINAL_BETA_REHEARSAL.md). The rehearsal sample is not a 1,000-case labelled benchmark; see the source/reference limits there before interpreting metrics.
+
 ## Run the complete local suite
 
 From PowerShell:
@@ -98,7 +100,7 @@ Phase 2 workflow tests also verify draft revision conflicts, immutable published
 - Real OpenAI/Gemini HTTP responses, provider rate limits, refusals, and billing metadata.
 - Browser rendering in Playwright across browsers other than Chromium.
 - Large-corpus performance and concurrent workers.
-- Backup/restore, HTTPS deployment, and production secret rotation.
+- Real-workspace backup restoration, HTTPS deployment, and production secret rotation. A synthetic isolated PostgreSQL/artifact-volume restore mechanics drill passed; it does not validate an actual project restore or encrypted off-host backup.
 
 
 The evaluation methods-report download is tested against synthetic, frozen SQLite study, selection, run, and evaluation rows. Service checks compare the report provenance and aggregate fields to their source rows, cover AI and two-annotator evaluations, reject invalid and cross-project evaluation references, and confirm corpus texts, record IDs, and annotator usernames are omitted. Chromium verifies the Markdown attachment content and that non-manager members receive 403. No live provider call is made.
